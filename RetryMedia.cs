@@ -15,6 +15,8 @@ internal static class RetryMedia
     private sealed record Cycle(byte[][] Parts, byte[] CounterSteps);
     private static readonly Cycle Avc = ReadCycle("retry");
     private static readonly Cycle Hevc = ReadCycle("retry-hevc");
+    private static readonly Cycle WaitingAvc = ReadCycle("waiting");
+    private static readonly Cycle WaitingHevc = ReadCycle("waiting-hevc");
 
     internal static int GetDurationTicks90k(long slot)
     {
@@ -35,10 +37,12 @@ internal static class RetryMedia
 
     internal static byte[] GetSegment(long slot) => GetSegment(slot, hevc: false);
 
-    internal static byte[] GetSegment(long slot, bool hevc)
+    internal static byte[] GetSegment(long slot, bool hevc) => GetSegment(slot, hevc, waiting: false);
+
+    internal static byte[] GetSegment(long slot, bool hevc, bool waiting)
     {
         int phase = Phase(slot);
-        var cycle = hevc ? Hevc : Avc;
+        var cycle = waiting ? (hevc ? WaitingHevc : WaitingAvc) : (hevc ? Hevc : Avc);
         byte[] result = (byte[])cycle.Parts[phase].Clone();
         int completedCycles = (int)((slot / PhaseCount) & 15);
         for (int i = 0; i < result.Length; i += PacketLength)

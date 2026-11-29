@@ -5,13 +5,17 @@ namespace LiveStreamGateway.Tests;
 public class RetryMediaTests
 {
     [Theory]
-    [InlineData(0L, false)]
-    [InlineData(0L, true)]
-    [InlineData(27962L, false)] // The next segment passes the MPEG 33-bit clock wrap.
-    [InlineData(27962L, true)]
-    [InlineData(1795938556L, false)] // A normal epoch-sized HLS sequence number.
-    [InlineData(1795938556L, true)]
-    public void ConsecutiveLoopsKeepTransportCountersAndMediaClocks(long slot, bool hevc)
+    [InlineData(0L, false, false)]
+    [InlineData(0L, true, false)]
+    [InlineData(27962L, false, false)] // The next segment passes the MPEG 33-bit clock wrap.
+    [InlineData(27962L, true, false)]
+    [InlineData(27962L, false, true)]
+    [InlineData(27962L, true, true)]
+    [InlineData(1795938556L, false, false)] // A normal epoch-sized HLS sequence number.
+    [InlineData(1795938556L, true, false)]
+    [InlineData(1795938556L, false, true)]
+    [InlineData(1795938556L, true, true)]
+    public void ConsecutiveLoopsKeepTransportCountersAndMediaClocks(long slot, bool hevc, bool waiting)
     {
         var lastCounter = new Dictionary<int, int>();
         long clockMask = (1L << 33) - 1;
@@ -19,7 +23,7 @@ public class RetryMediaTests
         int videoCount = 0, audioCount = 0;
         for (long n = slot; n < slot + 5; n++)
         {
-            byte[] data = RetryMedia.GetSegment(n, hevc);
+            byte[] data = RetryMedia.GetSegment(n, hevc, waiting);
             long? firstVideo = null, firstAudio = null;
             long? firstPcr = null;
             Assert.Equal(0, data.Length % 188);

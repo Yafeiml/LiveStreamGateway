@@ -725,7 +725,7 @@ function createChannelCardHtml(ch, canReorder = true) {
     } else if (ch.statusMessage?.includes('Cookie') || ch.statusMessage?.includes('登录')) {
         statusBadgeClass = 'error';
         statusPillHtml = `<span class="status-dot-pulse error"></span><span>Cookie失效</span>`;
-    } else if (ch.statusMessage?.includes('检测中') || ch.statusMessage?.includes('初始化')) {
+    } else if (ch.channelState === 'Checking' || ch.statusMessage?.includes('检测中') || ch.statusMessage?.includes('初始化')) {
         statusBadgeClass = 'waiting';
         statusPillHtml = `<span class="status-dot-pulse waiting"></span><span>检测中...</span>`;
     } else {
@@ -758,11 +758,11 @@ function createChannelCardHtml(ch, canReorder = true) {
         }
     }
 
-    // 试播按钮可用状态 (只有推流中才能试播)
-    // 试播纯图标按钮 (与右侧重启/编辑/删除保持一致)
-    const canPreview = ch.isLive && Boolean(ch.hlsUrl);
+    const canPreview = ch.enable && Boolean(ch.hlsUrl) &&
+        (ch.isLive || ch.channelState === 'Ready' || ch.channelState === 'Offline');
+    const previewTitle = ch.channelState === 'Offline' ? '打开频道，等待开播' : '试播';
     const previewBtnHtml = canPreview
-        ? `<button class="btn-icon" onclick="openPreviewModal('${ch.id}', '${escapeHtml(ch.name)}', '${ch.hlsUrl}')" title="试播">
+        ? `<button class="btn-icon" onclick="openPreviewModal('${ch.id}', '${escapeHtml(ch.name)}', '${ch.hlsUrl}')" title="${previewTitle}" aria-label="${previewTitle}">
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
                     <polygon points="6 3 20 12 6 21 6 3"></polygon>
                 </svg>

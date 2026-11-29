@@ -19,7 +19,8 @@ public sealed class PlaybackTimelineTests : IDisposable
         .Single(line => line.StartsWith(tag, StringComparison.Ordinal))[tag.Length..], CultureInfo.InvariantCulture);
     private static long RetryIndex(string name) => long.Parse(name.AsSpan(6, name.Length - 9), CultureInfo.InvariantCulture);
 
-    private void WriteSource(string session, long start, int count, double writtenSeconds, int? missing = null, int duration = 3)
+    private void WriteSource(string session, long start, int count, double writtenSeconds, int? missing = null, int duration = 3,
+        string manifestName = "stream.m3u8")
     {
         var lines = new List<string> { "#EXTM3U", "#EXT-X-VERSION:3", $"#EXT-X-TARGETDURATION:{duration}", $"#EXT-X-MEDIA-SEQUENCE:{start}" };
         for (int i = 0; i < count; i++)
@@ -30,14 +31,17 @@ public sealed class PlaybackTimelineTests : IDisposable
             lines.Add($"#EXTINF:{duration}.000000,");
             lines.Add(file);
         }
-        string path = Path.Combine(_dir, "stream.m3u8");
+        string path = Path.Combine(_dir, manifestName);
         File.WriteAllLines(path, lines);
         File.SetLastWriteTimeUtc(path, Start.AddSeconds(writtenSeconds).UtcDateTime);
     }
 
     private string? Render(string? id, double seconds, Func<string, bool>? verify = null, Func<string, PlaybackVideoCodec>? codec = null,
-        Func<string, long?>? readClock = null) => _timeline.Render(_dir, id, Start.AddSeconds(seconds), verify ?? (_ => true),
-            codec ?? (_ => PlaybackVideoCodec.Avc), readClock ?? (f => long.Parse(File.ReadAllText(f), CultureInfo.InvariantCulture)));
+        Func<string, long?>? readClock = null, bool offline = false, bool sourceError = false,
+        Func<PlaybackVideoCodec, PlaybackVideoCodec, bool, string?>? select = null) =>
+            _timeline.Render(_dir, id, Start.AddSeconds(seconds), verify ?? (_ => true),
+                codec ?? (_ => PlaybackVideoCodec.Avc), readClock ?? (f => long.Parse(File.ReadAllText(f), CultureInfo.InvariantCulture)),
+                confirmedOffline: offline, sourceError: sourceError, selectCompatibleSession: select);
     private bool CanRead(string name, double seconds) => _timeline.TryGetSegment(name, Start.AddSeconds(seconds), out _, out _);
 
     [Fact]
@@ -51,6 +55,72 @@ public sealed class PlaybackTimelineTests : IDisposable
         Assert.Null(Render(First, 30));
         Assert.Equal([Name(First, 100)], Media(Render(First, 0)!));
         Assert.True(_timeline.HasRecentViewer(Start));
+    }
+
+    [Fact]
+    public void ConfirmedOfflineColdTuneHasUsableWindowSharedByViewersAndAdvancesForHours()
+    {
+        Assert.Null(Render(null, 0, sourceError: true));
+        string initial = Render(null, 0, offline: true)!;
+        Assert.Equal(initial, Render(null, 0, offline: true));
+        Assert.DoesNotContain("#EXT-X-ENDLIST", initial);
+        Assert.All(Media(initial), file => Assert.Matches(@"^waiting-\d+\.ts$", file));
+        var seconds = initial.Split('\n').Where(line => line.StartsWith("#EXTINF:")).Sum(
+            line => double.Parse(line[8..^1], CultureInfo.InvariantCulture));
+        Assert.True(seconds >= 3 * Tag(initial, "#EXT-X-TARGETDURATION:"));
+        Assert.All(Published(initial), name => Assert.True(CanRead(name, 1)));
+        string manifest = initial;
+        for (int at = 30; at <= 10800; at += 30)
+            manifest = Render(null, at, offline: true)!;
+        Assert.Equal(15, Media(manifest).Length);
+        Assert.True(Tag(manifest, "#EXT-X-MEDIA-SEQUENCE:") > Tag(initial, "#EXT-X-MEDIA-SEQUENCE:") + 3000);
+        Assert.DoesNotContain("#EXT-X-DISCONTINUITY\n", manifest);
+        Assert.All(Published(manifest), name => Assert.True(CanRead(name, 10800)));
+        Assert.False(CanRead(Published(initial)[^1], 10800));
+        Assert.Empty(_timeline.GetRetainedSourceFiles(Start.AddHours(3)));
+        Assert.Null(Render(null, 11000));
+        Assert.False(_timeline.HasRecentViewer(Start.AddSeconds(11000)));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OfflineToBroadcastNeedsVerifiedPairAndAlignsClocksForTheRememberedCodec(bool hevc)
+    {
+        const long mask = (1L << 33) - 1;
+        PlaybackVideoCodec SourceCodec(string _) => hevc ? PlaybackVideoCodec.Hevc : PlaybackVideoCodec.Avc;
+        if (hevc)
+        {
+            WriteSource(Second, 100, 2, -200);
+            Assert.NotNull(Render(Second, -200, codec: SourceCodec));
+        }
+        var waiting = Render(null, 0, offline: true)!;
+        WriteSource(First, 10, 1, 1);
+        Assert.Equal(waiting, Render(First, 1, codec: SourceCodec));
+        WriteSource(First, 10, 2, 2);
+        Assert.Equal(waiting, Render(First, 2, file => !file.EndsWith(Name(First, 10)), SourceCodec));
+        WriteSource(First, 11, 2, 8);
+        string recovered = Render(First, 8, codec: SourceCodec)!;
+        string[] published = Published(recovered);
+        Assert.Equal(Published(waiting), published[..^2]);
+        Assert.Equal([Name(First, 11), Name(First, 12)], Media(recovered)[^2..]);
+        Assert.True(_timeline.TryGetSegment(published[^3], Start.AddSeconds(8), out string waitingFile, out long waitingOffset));
+        long waitingSlot = long.Parse(Path.GetFileNameWithoutExtension(waitingFile).Split('-')[^1], CultureInfo.InvariantCulture);
+        Assert.True(_timeline.TryGetSegment(published[^2], Start.AddSeconds(8), out _, out long realOffset));
+        Assert.Equal((RetryMedia.GetStartTicks90k(waitingSlot) + waitingOffset + RetryMedia.GetDurationTicks90k(waitingSlot)) & mask,
+            (11 * 270000L + realOffset) & mask);
+        Assert.Single(recovered.Split('\n'), line => line == "#EXT-X-DISCONTINUITY");
+        Assert.Equal(SourceCodec(""), _timeline.LastLiveCodec);
+        string next = Render(null, 10)!;
+        Assert.StartsWith(hevc ? "retry-hevc-" : "retry-", Media(next)[^1]);
+        // Confirmed offline has different wording from a transport error. Already published URLs stay available.
+        string offline = Render(null, 15, offline: true)!;
+        Assert.StartsWith(hevc ? "waiting-hevc-" : "waiting-", Media(offline)[^1]);
+        Assert.True(CanRead(Published(next)[^1], 15));
+        Assert.StartsWith(hevc ? "retry-hevc-" : "retry-", Media(Render(null, 19, sourceError: true)!)[^1]);
+        Assert.Null(Render(null, 200));
+        string coldAgain = Render(null, 201, offline: true)!;
+        Assert.All(Media(coldAgain), file => Assert.StartsWith(hevc ? "waiting-hevc-" : "waiting-", file));
     }
 
     [Fact]
@@ -85,6 +155,96 @@ public sealed class PlaybackTimelineTests : IDisposable
         for (int i = 1; i < dates.Length; i++)
             Assert.True(dates[i] > dates[i - 1]);
         Assert.Contains(Name(First, 22), _timeline.GetRetainedSourceFiles(Start.AddSeconds(14)));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DifferentNativeCodecOnlyPublishesCompatibleOutputUntilTheViewerLeaves(bool hevcWait)
+    {
+        var waitingCodec = hevcWait ? PlaybackVideoCodec.Hevc : PlaybackVideoCodec.Avc;
+        var nativeCodec = hevcWait ? PlaybackVideoCodec.Avc : PlaybackVideoCodec.Hevc;
+        if (hevcWait)
+        {
+            WriteSource(Second, 40, 2, -200);
+            Assert.NotNull(Render(Second, -200, codec: _ => waitingCodec));
+        }
+        Assert.NotNull(Render(null, 0, offline: true));
+        PlaybackVideoCodec Codec(string file) => Path.GetFileName(file).StartsWith("segment_" + Second)
+            ? waitingCodec : nativeCodec;
+        string Select(PlaybackVideoCodec input, PlaybackVideoCodec target, bool shortenGops)
+        {
+            Assert.Equal(nativeCodec, input);
+            Assert.Equal(waitingCodec, target);
+            Assert.False(shortenGops);
+            return Second;
+        }
+        WriteSource(First, 100, 2, 2);
+        Assert.StartsWith("waiting-", Media(Render(First, 2, codec: Codec, select: Select)!)[^1]);
+        string compatManifest = $"compat-{Second}.m3u8";
+        WriteSource(Second, 15, 1, 3, manifestName: compatManifest);
+        Assert.StartsWith("waiting-", Media(Render(First, 3, codec: Codec, select: Select)!)[^1]);
+        WriteSource(Second, 15, 2, 6, manifestName: compatManifest);
+        string live = Render(First, 6, codec: Codec, select: Select)!;
+        Assert.Equal([Name(Second, 15), Name(Second, 16)], Media(live)[^2..]);
+        Assert.DoesNotContain(Name(First, 100), live);
+        Assert.Equal(nativeCodec, _timeline.LastLiveCodec);
+        string next = Media(Render(null, 9, offline: true)!)[^1];
+        Assert.Equal(hevcWait, next.Contains("-hevc-"));
+        string cold = Media(Render(null, 160, offline: true)!)[^1];
+        Assert.Equal(!hevcWait, cold.Contains("-hevc-"));
+        WriteSource(First, 200, 2, 300);
+        string fresh = Render(First, 300, codec: Codec, select: (_, _, _) => throw new Exception("No active waiting viewer"))!;
+        Assert.Equal([Name(First, 200), Name(First, 201)], Media(fresh));
+    }
+
+    [Theory]
+    [InlineData("8.499", false)]
+    [InlineData("8.500", true)]
+    [InlineData("12.000", true)]
+    public void WaitingPlaylistKeepsTargetAndNormalizesOnlyOverlongRealSegments(string duration, bool convert)
+    {
+        string opening = Render(null, 0, offline: true)!;
+        var target = Tag(opening, "#EXT-X-TARGETDURATION:");
+        Assert.Equal(8, target);
+        WriteSource(First, 3, 2, 2, duration: 12);
+        var file = Path.Combine(_dir, "stream.m3u8");
+        File.WriteAllText(file, File.ReadAllText(file).Replace("#EXTINF:12.000000", "#EXTINF:" + duration));
+        File.SetLastWriteTimeUtc(file, Start.AddSeconds(2).UtcDateTime);
+        string Select(PlaybackVideoCodec input, PlaybackVideoCodec output, bool shorten)
+        {
+            Assert.Equal(input, output);
+            Assert.Equal(convert, shorten);
+            return Second;
+        }
+        string pending = Render(First, 2, select: Select)!;
+        Assert.Equal(target, Tag(pending, "#EXT-X-TARGETDURATION:"));
+        if (!convert)
+        {
+            Assert.Equal(Name(First, 4), Media(pending)[^1]);
+            return;
+        }
+        Assert.StartsWith("waiting-", Media(pending)[^1]);
+        WriteSource(Second, 42, 2, 4, manifestName: $"compat-{Second}.m3u8");
+        string converted = Render(First, 4, select: Select)!;
+        Assert.Equal(Name(Second, 43), Media(converted)[^1]);
+        Assert.DoesNotContain(Name(First, 3), converted);
+        Assert.Equal(converted, Render(First, 14, select: Select)); // healthy 12s input cadence, short output segments
+        WriteSource(First, 11, 2, 16, duration: 3);
+        Render(First, 16, select: Select); // Compatibility continues for the same tuned viewer.
+    }
+
+    [Fact]
+    public void CompatibilityInputFeedsTwoNearLiveEdgeThenOnlyNewCompletedNativeParts()
+    {
+        WriteSource(First, 20, 9, 0);
+        var first = PlaybackTimeline.ReadCompatibilityInput(_dir, First, null);
+        Assert.Equal([27L, 28L], first.Select(p => p.Sequence));
+        Assert.Empty(PlaybackTimeline.ReadCompatibilityInput(_dir, First, 28));
+        WriteSource(First, 26, 6, 3, missing: 3);
+        Assert.Equal([30L, 31L], PlaybackTimeline.ReadCompatibilityInput(_dir, First, 28).Select(p => p.Sequence));
+        WriteSource(Second, 50, 2, 6);
+        Assert.Empty(PlaybackTimeline.ReadCompatibilityInput(_dir, First, 31));
     }
 
     [Fact]

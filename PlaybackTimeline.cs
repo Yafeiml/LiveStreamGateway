@@ -3,10 +3,13 @@ using System.Text;
 using LiveStreamGateway;
 
 /// <summary>The playlist seen by viewers. The recovery manager continues to read FFmpeg's own playlist.</summary>
-internal sealed class PlaybackTimeline
+internal sealed class PlaybackTimeline(PlaybackVideoCodec lastLiveCodec = PlaybackVideoCodec.Unknown)
 {
     private const int WindowSegments = 15;
     private const int MinimumTargetSeconds = 8;
+    // Eight ready-to-read 3.4s parts exceed three target durations. A tuner can open and probe
+    // the offline service immediately, without waiting in real time for an initial HLS window.
+    private const int WaitingStartupSegments = 8;
     private const long ClockWrap = 1L << 33;
     private const long ClockMask = ClockWrap - 1;
     private static readonly TimeSpan ViewerTimeout = TimeSpan.FromMinutes(2);
@@ -21,11 +24,17 @@ internal sealed class PlaybackTimeline
     private long? _nextClock;
     private long _realOffset;
     private PlaybackVideoCodec _videoCodec;
+    private PlaybackVideoCodec _waitingCodec, _nativeCodec;
+    private string? _nativeSegment;
+    private bool _shortenGops;
     private int _codecReadAttempts;
     private TimeSpan _stallGrace = TimeSpan.FromSeconds(10);
-    private bool _retrying, _finished;
+    private enum Picture { Live, Retry, Waiting }
+    private Picture _picture;
+    private bool _finished;
+    internal PlaybackVideoCodec LastLiveCodec { get; private set; } = lastLiveCodec;
 
-    private sealed record Segment(string File, double Duration, bool Discontinuity, DateTimeOffset ProgramTime, bool IsRetry, long Offset)
+    private sealed record Segment(string File, double Duration, bool Discontinuity, DateTimeOffset ProgramTime, Picture Picture, long Offset)
     {
         public string PublicFile { get; } = Offset == 0 ? File : FormattableString.Invariant($"clock-{Offset}-{File}");
     }
@@ -41,7 +50,9 @@ internal sealed class PlaybackTimeline
     }
 
     internal string? Render(string channelDirectory, string? sourceSessionId, DateTimeOffset now, Func<string, bool> isDecodable,
-        Func<string, PlaybackVideoCodec>? getCodec = null, Func<string, long?>? readVideoClock = null)
+        Func<string, PlaybackVideoCodec>? getCodec = null, Func<string, long?>? readVideoClock = null,
+        bool confirmedOffline = false, bool sourceError = false,
+        Func<PlaybackVideoCodec, PlaybackVideoCodec, bool, string?>? selectCompatibleSession = null)
     {
         lock (_gate)
         {
@@ -51,19 +62,29 @@ internal sealed class PlaybackTimeline
             PruneRetained(now);
             if (_window.Count > 0 && now - _lastRequest >= ViewerTimeout) ResetIdle(now);
 
+            getCodec ??= PlaybackSegmentValidation.GetVideoCodec;
+            bool noNativeSession = sourceSessionId == null;
             var source = ReadSource(channelDirectory, sourceSessionId);
+            if (source != null && _waitingCodec != PlaybackVideoCodec.Unknown && now - source.Written <= Grace(source.TargetDuration))
+                source = SelectWaitingSource(source, ref sourceSessionId, channelDirectory, getCodec, selectCompatibleSession);
             if (source != null && now - source.Written <= Grace(source.TargetDuration))
-                AppendReal(source, sourceSessionId!, channelDirectory, isDecodable, getCodec ?? PlaybackSegmentValidation.GetVideoCodec,
+                AppendReal(source, sourceSessionId!, channelDirectory, isDecodable, getCodec,
                     readVideoClock ?? ReadClock, now);
-            if (_window.Count == 0) return null; // First tune-in needs a real, live channel.
+            if (confirmedOffline && noNativeSession && _picture != Picture.Waiting)
+            {
+                BeginWaiting(now);
+            }
+            if (_window.Count == 0 && _picture == Picture.Live) return null;
 
             bool replaced = _realSession != sourceSessionId;
-            if (!_retrying && CanInsertRetry && (replaced || now - _lastRealAdvance >= _stallGrace))
+            if (sourceError && noNativeSession && _picture == Picture.Waiting)
+                _picture = Picture.Retry;
+            else if (_picture == Picture.Live && CanInsertRetry && (replaced || now - _lastRealAdvance >= _stallGrace))
             {
-                _retrying = true;
+                _picture = Picture.Retry;
                 _nextRetryAt = now;
             }
-            if (_retrying) AppendRetryUntil(now);
+            if (_picture != Picture.Live) AppendSlateUntil(now);
             _lastRequest = now;
             return Playlist();
         }
@@ -100,9 +121,9 @@ internal sealed class PlaybackTimeline
         lock (_gate)
         {
             PruneRetained(now);
-            var names = _retained.Values.Where(item => !item.Segment.IsRetry).Select(item => item.Segment.File).ToHashSet(StringComparer.Ordinal);
+            var names = _retained.Values.Where(item => item.Segment.Picture == Picture.Live).Select(item => item.Segment.File).ToHashSet(StringComparer.Ordinal);
             if (WindowStillReadable(now))
-                foreach (var segment in _window.Where(s => !s.IsRetry)) names.Add(segment.File);
+                foreach (var segment in _window.Where(s => s.Picture == Picture.Live)) names.Add(segment.File);
             return names;
         }
     }
@@ -118,7 +139,7 @@ internal sealed class PlaybackTimeline
 
     private void ResetIdle(DateTimeOffset now)
     {
-        // A later viewer must tune a real feed again. Keep the public numbering monotonic.
+        // The next viewer starts a fresh presentation. Keep the public numbering monotonic.
         _firstSequence += _window.Count;
         _removedDiscontinuities += _window.Count(s => s.Discontinuity);
         foreach (var segment in _window)
@@ -132,7 +153,10 @@ internal sealed class PlaybackTimeline
         _lastRealSequence = -1;
         _nextClock = null;
         _realOffset = 0;
-        _retrying = false;
+        _waitingCodec = _nativeCodec = PlaybackVideoCodec.Unknown;
+        _nativeSegment = null;
+        _shortenGops = false;
+        _picture = Picture.Live;
         _targetDuration = 0;
     }
 
@@ -142,6 +166,40 @@ internal sealed class PlaybackTimeline
 
     private static long? ReadClock(string file) => TimedTransportStream.TryReadVideoClock(file, out long ticks) ? ticks : null;
 
+    private Source? SelectWaitingSource(Source source, ref string? sessionId, string directory, Func<string, PlaybackVideoCodec> getCodec,
+        Func<PlaybackVideoCodec, PlaybackVideoCodec, bool, string?>? selectCompatibleSession)
+    {
+        // Use the muxer's local PMT, without any additional upstream request. Retry an incomplete PMT.
+        string tail = source.Segments[^1].File;
+        if (tail != _nativeSegment || _nativeCodec == PlaybackVideoCodec.Unknown)
+        {
+            _nativeCodec = getCodec(Path.Combine(directory, tail));
+            _nativeSegment = tail;
+        }
+        if (_nativeCodec == PlaybackVideoCodec.Unknown) return null;
+        if (_nativeCodec == PlaybackVideoCodec.Unsupported) return source;
+        LastLiveCodec = _nativeCodec;
+        // A target duration already issued to the tuner is fixed. Only latch conversion if a
+        // segment about to be published rounds above it; keep the choice until this tune ends.
+        var incoming = _realSession == sessionId && _picture == Picture.Live
+            ? source.Segments.Where(s => s.Sequence > _lastRealSequence) : source.Segments.TakeLast(2);
+        _shortenGops |= incoming.Any(s => s.Duration >= _targetDuration + 0.5);
+        string? compatibleId = selectCompatibleSession?.Invoke(_nativeCodec, _waitingCodec, _shortenGops);
+        if (_nativeCodec != _waitingCodec || _shortenGops)
+        {
+            sessionId = compatibleId;
+            if (compatibleId == null || (_picture != Picture.Live && source.Segments.Count < 2)) return null;
+            var compatible = ReadSource(directory, compatibleId, $"compat-{compatibleId}.m3u8");
+            // A long native GOP arrives in bursts. The short output segment duration is not the
+            // upstream's expected interval between arrivals.
+            return compatible == null ? null : compatible with { TargetDuration = Math.Max(source.TargetDuration, compatible.TargetDuration) };
+        }
+        if (_picture != Picture.Live && source.Segments.Count >= 2 &&
+            getCodec(Path.Combine(directory, source.Segments[^2].File)) != _waitingCodec)
+            return null; // A codec change may straddle this recovery pair.
+        return source;
+    }
+
     private void AppendReal(Source source, string session, string directory, Func<string, bool> isDecodable,
         Func<string, PlaybackVideoCodec> getCodec, Func<string, long?> readClock, DateTimeOffset now)
     {
@@ -149,7 +207,7 @@ internal sealed class PlaybackTimeline
         bool sameSession = session == _realSession;
         if (sameSession && tail.Sequence <= _lastRealSequence) return;
         bool initial = _window.Count == 0;
-        bool recovering = !initial && (_retrying || !sameSession);
+        bool recovering = !initial && (_picture != Picture.Live || !sameSession);
         long? recoveryClock = null;
         if (recovering && CanInsertRetry)
         {
@@ -198,7 +256,7 @@ internal sealed class PlaybackTimeline
                 }
             }
             _nextClock = ((mappedClock ?? _nextClock) + (long)Math.Round(s.Duration * 90000)) & ClockMask;
-            Append(new(s.File, s.Duration, boundary, start, false, _realOffset), now);
+            Append(new(s.File, s.Duration, boundary, start, Picture.Live, _realOffset), now);
             codecMayHaveChanged |= s.Discontinuity;
             first = false;
         }
@@ -213,13 +271,15 @@ internal sealed class PlaybackTimeline
         {
             _codecReadAttempts++;
             _videoCodec = getCodec(Path.Combine(directory, tail.File));
+            if (_waitingCodec == PlaybackVideoCodec.Unknown && _videoCodec is (PlaybackVideoCodec.Avc or PlaybackVideoCodec.Hevc))
+                LastLiveCodec = _videoCodec;
         }
         _realSession = session;
         _lastRealSequence = tail.Sequence;
         _stallGrace = Grace(source.TargetDuration);
         // Repeated HTTP reads of an unchanging media tail are not evidence of progress.
         _lastRealAdvance = source.Written < now ? source.Written : now;
-        _retrying = false;
+        _picture = Picture.Live;
     }
 
     private bool Verify(string name, string directory, Func<string, bool> isDecodable)
@@ -231,27 +291,53 @@ internal sealed class PlaybackTimeline
         catch (UnauthorizedAccessException) { return false; }
     }
 
-    private void AppendRetryUntil(DateTimeOffset now)
+    private void BeginWaiting(DateTimeOffset now)
+    {
+        if (_window.Count == 0)
+        {
+            long firstSlot = Math.Max(_lastSlot + 1, SlotAt(now) - WaitingStartupSegments + 1);
+            _firstSequence = Math.Max(_firstSequence, firstSlot);
+            _targetDuration = MinimumTargetSeconds;
+            _nextClock = RetryMedia.GetStartTicks90k(firstSlot);
+            _lastSlot = firstSlot - 1;
+            _nextRetryAt = now;
+            for (int i = 0; i < WaitingStartupSegments - 1; i++)
+                _nextRetryAt -= TimeSpan.FromSeconds(RetryMedia.GetDurationTicks90k(firstSlot + i) / 90000d);
+        }
+        else if (_picture == Picture.Live)
+        {
+            _nextRetryAt = now;
+        }
+        if (_waitingCodec == PlaybackVideoCodec.Unknown)
+            _waitingCodec = LastLiveCodec == PlaybackVideoCodec.Hevc ? PlaybackVideoCodec.Hevc : PlaybackVideoCodec.Avc;
+        _videoCodec = _waitingCodec;
+        _picture = Picture.Waiting;
+    }
+
+    private static long SlotAt(DateTimeOffset time) => Math.Max(0L,
+        (long)(time.ToUnixTimeMilliseconds() / (1000d * RetryMedia.NominalDurationSeconds)));
+
+    private void AppendSlateUntil(DateTimeOffset now)
     {
         // At most one slot per media duration, regardless of simultaneous viewers or refresh rate.
         // ResetIdle caps catch-up after long pauses.
         while (_nextRetryAt <= now)
         {
-            bool boundary = !_window[^1].IsRetry;
-            long slot = boundary ? Math.Max(_lastSlot + 1, (long)(_nextRetryAt.ToUnixTimeMilliseconds() / (1000d * RetryMedia.NominalDurationSeconds))) : _lastSlot + 1;
+            bool boundary = _window.Count > 0 && _window[^1].Picture != _picture;
+            long slot = boundary ? Math.Max(_lastSlot + 1, SlotAt(_nextRetryAt)) : _lastSlot + 1;
             long rawClock = RetryMedia.GetStartTicks90k(slot);
             int durationTicks = RetryMedia.GetDurationTicks90k(slot);
             double durationSeconds = durationTicks / 90000d;
-            long offset = (_nextClock!.Value - rawClock) & ClockMask;
-            Append(new(RetryName(slot, _videoCodec == PlaybackVideoCodec.Hevc), durationSeconds, boundary, _nextRetryAt, true, offset), now);
+            _nextClock ??= rawClock;
+            long offset = (_nextClock.Value - rawClock) & ClockMask;
+            string prefix = _picture == Picture.Waiting ? "waiting-" : "retry-";
+            string file = string.Create(CultureInfo.InvariantCulture, $"{prefix}{(_videoCodec == PlaybackVideoCodec.Hevc ? "hevc-" : "")}{slot}.ts");
+            Append(new(file, durationSeconds, boundary, _nextRetryAt, _picture, offset), now);
             _nextClock = (_nextClock.Value + durationTicks) & ClockMask;
             _lastSlot = slot;
-            _nextRetryAt = _nextRetryAt.AddSeconds(durationSeconds);
+            _nextRetryAt += TimeSpan.FromSeconds(durationSeconds);
         }
     }
-
-    private static string RetryName(long slot, bool hevc) =>
-        string.Create(CultureInfo.InvariantCulture, $"retry-{(hevc ? "hevc-" : "")}{slot}.ts");
 
     private TimeSpan Retention(double duration) =>
         TimeSpan.FromSeconds(Math.Max(Globals.HLS_SEGMENT_RETENTION_SECONDS, _window.Sum(s => s.Duration) + duration));
@@ -291,11 +377,19 @@ internal sealed class PlaybackTimeline
         return output.ToString();
     }
 
-    private static Source? ReadSource(string directory, string? session)
+    internal static (long Sequence, string File)[] ReadCompatibilityInput(string directory, string sourceSession, long? after)
+    {
+        var source = ReadSource(directory, sourceSession);
+        if (source == null) return [];
+        var next = after.HasValue ? source.Segments.Where(s => s.Sequence > after.Value) : source.Segments.TakeLast(2);
+        return next.Select(s => (s.Sequence, s.File)).ToArray();
+    }
+
+    private static Source? ReadSource(string directory, string? session, string manifestName = "stream.m3u8")
     {
         if (session == null || !Guid.TryParseExact(session, "N", out _)) return null;
         const string sequenceTag = "#EXT-X-MEDIA-SEQUENCE:", durationTag = "#EXTINF:", targetTag = "#EXT-X-TARGETDURATION:", dateTag = "#EXT-X-PROGRAM-DATE-TIME:";
-        var file = new FileInfo(Path.Combine(directory, "stream.m3u8"));
+        var file = new FileInfo(Path.Combine(directory, manifestName));
         try
         {
             var written = file.LastWriteTimeUtc;

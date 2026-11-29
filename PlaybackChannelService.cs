@@ -3,7 +3,7 @@ using LiveStreamGateway;
 
 public partial class StreamManagerService
 {
-    private sealed record FinishedPlayback(PlaybackTimeline Timeline, string Playlist, DateTimeOffset Until);
+    private sealed record FinishedPlayback(PlaybackTimeline Timeline, DateTimeOffset Until);
 
     private sealed class ChannelPlayback
     {
@@ -14,7 +14,7 @@ public partial class StreamManagerService
 
     private readonly ConcurrentDictionary<string, ChannelPlayback> _playback = new(StringComparer.Ordinal);
 
-    internal string? ReadPlaybackManifest(string channelId)
+    internal string? ReadPlaybackManifest(string channelId, bool confirmedOffline = false, bool sourceError = false)
     {
         var channel = _playback.GetOrAdd(channelId, _ => new());
         lock (channel)
@@ -23,11 +23,12 @@ public partial class StreamManagerService
             channel.Prune(now);
             var sessionId = _sessions.TryGetValue(channelId, out var session) && !SessionHasExited(session)
                 ? session.SessionId : null;
-            var playlist = channel.Current.Render(Path.Combine(Globals.HLS_FULL_PATH, channelId), sessionId,
-                now, PlaybackSegmentValidation.CanResume);
-            if (playlist != null) return playlist;
-            return sessionId == null && Globals.GetState(channelId) == ChannelState.Offline
-                ? channel.Finished.LastOrDefault()?.Playlist : null;
+            string directory = Path.Combine(Globals.HLS_FULL_PATH, channelId);
+            if (!channel.Current.HasRecentViewer(now)) session?.Compatibility.Release();
+            return channel.Current.Render(directory, sessionId, now, PlaybackSegmentValidation.CanResume,
+                confirmedOffline: confirmedOffline, sourceError: sourceError,
+                selectCompatibleSession: (input, target, shortenGops) => session?.Compatibility.Select(FFMPEG_EXE_PATH,
+                    directory, session.SessionId, input, target, shortenGops, now, details => LogLifecycle(channelId, "waiting-codec", details)));
         }
     }
 
@@ -39,9 +40,9 @@ public partial class StreamManagerService
             var now = DateTimeOffset.UtcNow;
             channel.Prune(now);
             if (!channel.Current.HasStarted) return;
-            if (channel.Current.Finish(now) is { } playlist)
-                channel.Finished.Add(new(channel.Current, playlist, now.AddSeconds(Globals.HLS_SEGMENT_RETENTION_SECONDS)));
-            channel.Current = new();
+            if (channel.Current.Finish(now) != null)
+                channel.Finished.Add(new(channel.Current, now.AddSeconds(Globals.HLS_SEGMENT_RETENTION_SECONDS)));
+            channel.Current = new(channel.Current.LastLiveCodec);
         }
     }
 
@@ -49,6 +50,20 @@ public partial class StreamManagerService
     {
         if (!_playback.TryGetValue(channelId, out var channel)) return false;
         lock (channel) return channel.Current.HasRecentViewer(DateTimeOffset.UtcNow);
+    }
+
+    private void ReleaseIdleCompatibility(string channelId, StreamingSession session)
+    {
+        if (!_playback.TryGetValue(channelId, out var channel)) return;
+        lock (channel)
+            if (!channel.Current.HasRecentViewer(DateTimeOffset.UtcNow))
+                session.Compatibility.Release();
+    }
+
+    private bool HasActivePlayback(string channelId)
+    {
+        if (!_playback.TryGetValue(channelId, out var channel)) return false;
+        lock (channel) return channel.Current.HasStarted;
     }
 
     internal bool TryGetPublishedSegment(string channelId, string publicName, out string sourceName, out long offset)

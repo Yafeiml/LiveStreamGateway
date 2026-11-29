@@ -50,6 +50,128 @@ public sealed class HuyaRecoveryIntegrationTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FirstViewersShareOneLookupAndReceiveTheConfirmedOfflineStream(bool onDemand)
+    {
+        await using var scope = new RecoveryTestScope();
+        var token = TestContext.Current.CancellationToken;
+        Globals.UpdateState(scope.Channel.Id, ChannelState.Checking);
+        Assert.Null(scope.Service.ReadPlaybackManifest(scope.Channel.Id));
+
+        var first = scope.Service.OpenPlaybackAsync(scope.Channel.Id, onDemand, token);
+        await scope.Extractor.Entered.WaitAsync(TestTimeout, token);
+        var second = scope.Service.OpenPlaybackAsync(scope.Channel.Id, onDemand, token);
+        scope.Extractor.ReportOffline();
+
+        var playlists = await Task.WhenAll(first, second).WaitAsync(TestTimeout, token);
+        foreach (var playlist in playlists)
+        {
+            Assert.NotNull(playlist);
+            Assert.Contains("waiting-", playlist);
+            Assert.DoesNotContain("#EXT-X-ENDLIST", playlist);
+            var file = playlist.Split('\n').First(line => line.EndsWith(".ts", StringComparison.Ordinal));
+            Assert.True(scope.Service.TryGetPublishedSegment(scope.Channel.Id, file, out var source, out _));
+            Assert.StartsWith("waiting-", source);
+        }
+        Assert.Equal(1, scope.Extractor.LookupCount);
+        Assert.Equal(ChannelState.Offline, scope.Status.State);
+        Assert.Empty(GetSessions(scope.Service));
+    }
+
+    [Fact]
+    public async Task ViewerJoiningIdleProbeGetsItsResultWithoutLaunchingASecondLookup()
+    {
+        await using var scope = new RecoveryTestScope();
+        var token = TestContext.Current.CancellationToken;
+        Globals.UpdateState(scope.Channel.Id, ChannelState.Checking);
+        var probe = (Task)PrivateMethod("ProbeIdleChannelAsync").Invoke(scope.Service, [scope.Channel, scope.Status, token])!;
+        await scope.Extractor.Entered.WaitAsync(TestTimeout, token);
+        Globals.LastClientAccessTime[scope.Channel.Id] = DateTime.UtcNow;
+        var viewer = scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, token);
+        scope.Extractor.ReportOffline();
+        await probe.WaitAsync(TestTimeout, token);
+        Assert.Contains("waiting-", await viewer.WaitAsync(TestTimeout, token));
+        Assert.Equal(1, scope.Extractor.LookupCount);
+    }
+
+    [Fact]
+    public async Task UnknownOrAuthenticationErrorCannotCreateAnOfflineWaitingStream()
+    {
+        await using var scope = new RecoveryTestScope();
+        var token = TestContext.Current.CancellationToken;
+        Globals.UpdateState(scope.Channel.Id, ChannelState.Checking);
+        var open = scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, token);
+        await scope.Extractor.Entered.WaitAsync(TestTimeout, token);
+        scope.Extractor.ReportAuthenticationError();
+        Assert.Null(await open.WaitAsync(TestTimeout, token));
+        Assert.Equal(ChannelState.Error, scope.Status.State);
+        Assert.Null(await scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, token));
+        Assert.Equal(1, scope.Extractor.LookupCount);
+    }
+
+    [Theory]
+    [InlineData("disabled")]
+    [InlineData("edited")]
+    [InlineData("recreated")]
+    [InlineData("recreated-config")]
+    public async Task OldOfflineLookupCannotPublishWaitingForChangedChannel(string change)
+    {
+        await using var scope = new RecoveryTestScope();
+        var token = TestContext.Current.CancellationToken;
+        var open = scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, token);
+        await scope.Extractor.Entered.WaitAsync(TestTimeout, token);
+        if (change == "recreated")
+        {
+            lock (Globals.StatusLock)
+            {
+                Globals.ChannelStatuses.Remove(scope.Status);
+                Globals.ChannelStatuses.Add(new() { Id = scope.Channel.Id, Name = scope.Channel.Name });
+            }
+        }
+        else
+        {
+            lock (Globals.ConfigLock)
+            {
+                // Management edits the existing configuration object in place.
+                if (change == "recreated-config")
+                {
+                    Globals.Config.Channels.Remove(scope.Channel);
+                    Globals.Config.Channels.Add(new ChannelConfig
+                    {
+                        Id = scope.Channel.Id, Name = scope.Channel.Name, Url = scope.Channel.Url,
+                        Platform = scope.Channel.Platform, Quality = scope.Channel.Quality
+                    });
+                }
+                else if (change == "edited") scope.Channel.Url += "/new-room";
+                else scope.Channel.Enable = false;
+            }
+        }
+        scope.Extractor.ReportOffline();
+        Assert.Null(await open.WaitAsync(TestTimeout, token));
+        Assert.NotEqual(ChannelState.Offline, Globals.GetState(scope.Channel.Id));
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task EnabledChannelCanBeTunedBeforeBackgroundStatusSync(bool onDemand, bool newlyAdded)
+    {
+        await using var scope = new RecoveryTestScope();
+        if (newlyAdded)
+        {
+            lock (Globals.StatusLock) Globals.ChannelStatuses.Remove(scope.Status);
+        }
+        else
+            Globals.UpdateState(scope.Channel.Id, ChannelState.Disabled); // enabled again before next poll
+        scope.Extractor.ReportOffline();
+        string? manifest = await scope.Service.OpenPlaybackAsync(scope.Channel.Id, onDemand, TestContext.Current.CancellationToken);
+        Assert.Contains("waiting-", manifest);
+        Assert.Equal(1, scope.Extractor.LookupCount);
+    }
+
+    [Theory]
     [InlineData(0, 0, true)]
     [InlineData(30, 30, true)]
     [InlineData(31, 30, false)]
@@ -847,16 +969,20 @@ public sealed class HuyaRecoveryIntegrationTests
         private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<string?> _result = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly string _source;
+        private int _lookupCount;
         internal DelayedExtractor(string id) : base(null) =>
             _source = $"file:///D:/Devtools/Codex/LiveStreamGateway/huya-failover-fix-20261113/nonexistent-{id}.ts";
         internal Task Entered => _entered.Task;
+        internal int LookupCount => Volatile.Read(ref _lookupCount);
         public override Task<string?> GetStreamUrlAsync(string url, string quality)
         {
+            Interlocked.Increment(ref _lookupCount);
             _entered.TrySetResult();
             return _result.Task;
         }
         internal void Complete() => _result.TrySetResult(_source);
         internal void ReportOffline() => _result.TrySetException(new Exception("Not Live"));
+        internal void ReportAuthenticationError() => _result.TrySetException(new Exception("Cookie Invalid"));
         public void Dispose() => _httpClient.Dispose();
     }
 
