@@ -86,21 +86,18 @@ namespace LiveStreamGateway
                 string realRoomId = rawId;
                 try
                 {
-                    var initReq = new HttpRequestMessage(HttpMethod.Get, $"https://api.live.bilibili.com/room/v1/Room/room_init?id={rawId}");
+                    using var initReq = new HttpRequestMessage(HttpMethod.Get, $"https://api.live.bilibili.com/room/v1/Room/room_init?id={rawId}");
                     initReq.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36");
                     if (!string.IsNullOrEmpty(_cookies)) initReq.Headers.TryAddWithoutValidation("Cookie", _cookies);
                     
-                    var initRes = await _httpClient.SendAsync(initReq);
+                    using var initRes = await _httpClient.SendAsync(initReq);
                     if (initRes.IsSuccessStatusCode)
                     {
                         var initJson = JsonNode.Parse(await initRes.Content.ReadAsStringAsync());
                         if (initJson?["code"]?.GetValue<int>() == 0)
                         {
-                            int liveStatus = initJson["data"]?["live_status"]?.GetValue<int>() ?? 0;
-                            if (liveStatus == 0)
-                            {
+                            if (IsConfirmedOffline(initJson))
                                 throw new Exception("Not Live (未开播)");
-                            }
                             realRoomId = initJson["data"]?["room_id"]?.ToString() ?? rawId;
                         }
                     }
@@ -123,65 +120,74 @@ namespace LiveStreamGateway
                 };
 
                 // 3. 请求现代 V2 播放流接口
-                var v2Req = new HttpRequestMessage(HttpMethod.Get, $"https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?room_id={realRoomId}&protocol=0,1&format=0,1,2&codec=0,1&qn={qn}&platform=web&ptype=8&dolby=5&panorama=1&hdr_type=0,1");
+                using var v2Req = new HttpRequestMessage(HttpMethod.Get, $"https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?room_id={realRoomId}&protocol=0,1&format=0,1,2&codec=0,1&qn={qn}&platform=web&ptype=8&dolby=5&panorama=1&hdr_type=0,1");
                 v2Req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36");
                 v2Req.Headers.TryAddWithoutValidation("Referer", $"https://live.bilibili.com/{realRoomId}");
                 if (!string.IsNullOrEmpty(_cookies)) v2Req.Headers.TryAddWithoutValidation("Cookie", _cookies);
 
-                var v2Resp = await _httpClient.SendAsync(v2Req);
-                var v2JsonStr = await v2Resp.Content.ReadAsStringAsync();
-                var v2Json = JsonNode.Parse(v2JsonStr);
-
-                if (v2Json?["data"]?["live_status"]?.GetValue<int>() == 0)
-                    throw new Exception("Not Live (未开播)");
-
-                int code = v2Json?["code"]?.GetValue<int>() ?? 0;
-                if (code == -101 || code == -400)
-                    throw new Exception("Cookie Invalid (Cookie失效或需登录)");
-
-                var streamArray = v2Json?["data"]?["playurl_info"]?["playurl"]?["stream"]?.AsArray();
-                if (streamArray != null && streamArray.Count > 0)
-                {
-                    // 优先选择 http_stream (FLV) 或 http_hls
-                    var selectedStream = streamArray.FirstOrDefault(s => s?["protocol_name"]?.GetValue<string>() == "http_stream") 
-                                         ?? streamArray[0];
-
-                    var formatArray = selectedStream?["format"]?.AsArray();
-                    if (formatArray != null && formatArray.Count > 0)
-                    {
-                        var selectedFormat = formatArray.FirstOrDefault(f => f?["format_name"]?.GetValue<string>() == "flv") 
-                                             ?? formatArray[0];
-
-                        var codecArray = selectedFormat?["codec"]?.AsArray();
-                        if (codecArray != null && codecArray.Count > 0)
-                        {
-                            // 优先 AVC (h264) 格式，兼容性最好且码率满速
-                            var selectedCodec = codecArray.FirstOrDefault(c => c?["codec_name"]?.GetValue<string>() == "avc") 
-                                                ?? codecArray[0];
-
-                            string baseUrl = selectedCodec?["base_url"]?.GetValue<string>() ?? "";
-                            var urlInfoArray = selectedCodec?["url_info"]?.AsArray();
-                            if (urlInfoArray != null && urlInfoArray.Count > 0)
-                            {
-                                // 优先选 gotcha 节点
-                                var selectedUrlInfo = urlInfoArray.FirstOrDefault(u => u?["host"]?.GetValue<string>()?.Contains("gotcha") == true)
-                                                      ?? urlInfoArray[0];
-
-                                string host = selectedUrlInfo?["host"]?.GetValue<string>() ?? "";
-                                string extra = selectedUrlInfo?["extra"]?.GetValue<string>() ?? "";
-                                return host + baseUrl + extra;
-                            }
-                        }
-                    }
-                }
-
-                throw new Exception("Not Live (未开播)");
+                using var v2Resp = await _httpClient.SendAsync(v2Req);
+                v2Resp.EnsureSuccessStatusCode();
+                var playInfo = JsonNode.Parse(await v2Resp.Content.ReadAsStringAsync());
+                return ExtractPlayUrl(playInfo);
             }
             catch (Exception ex)
             {
                 if (ex.Message.Contains("Not Live") || ex.Message.Contains("Cookie Invalid")) throw;
                 throw new Exception($"Bilibili Error: {ex.Message}");
             }
+        }
+
+        internal static bool IsConfirmedOffline(JsonNode? response) =>
+            response?["code"]?.GetValue<int>() == 0 && response["data"]?["live_status"]?.GetValue<int>() == 0;
+
+        internal static string ExtractPlayUrl(JsonNode? v2Json)
+        {
+            int? code = v2Json?["code"]?.GetValue<int>();
+            if (code is -101 or -400)
+                throw new Exception("Cookie Invalid (Cookie失效或需登录)");
+            if (code != 0)
+                throw new InvalidDataException($"播放接口返回异常 (code={code?.ToString() ?? "unknown"})");
+            if (IsConfirmedOffline(v2Json))
+                throw new Exception("Not Live (未开播)");
+
+            var streamArray = v2Json?["data"]?["playurl_info"]?["playurl"]?["stream"]?.AsArray();
+            if (streamArray != null && streamArray.Count > 0)
+            {
+                // 优先选择 http_stream (FLV) 或 http_hls
+                var selectedStream = streamArray.FirstOrDefault(s => s?["protocol_name"]?.GetValue<string>() == "http_stream")
+                                     ?? streamArray[0];
+
+                var formatArray = selectedStream?["format"]?.AsArray();
+                if (formatArray != null && formatArray.Count > 0)
+                {
+                    var selectedFormat = formatArray.FirstOrDefault(f => f?["format_name"]?.GetValue<string>() == "flv")
+                                         ?? formatArray[0];
+
+                    var codecArray = selectedFormat?["codec"]?.AsArray();
+                    if (codecArray != null && codecArray.Count > 0)
+                    {
+                        // 优先 AVC (h264) 格式，兼容性最好且码率满速
+                        var selectedCodec = codecArray.FirstOrDefault(c => c?["codec_name"]?.GetValue<string>() == "avc")
+                                            ?? codecArray[0];
+
+                        string baseUrl = selectedCodec?["base_url"]?.GetValue<string>() ?? "";
+                        var urlInfoArray = selectedCodec?["url_info"]?.AsArray();
+                        if (urlInfoArray != null && urlInfoArray.Count > 0)
+                        {
+                            // 优先选 gotcha 节点
+                            var selectedUrlInfo = urlInfoArray.FirstOrDefault(u => u?["host"]?.GetValue<string>()?.Contains("gotcha") == true)
+                                                  ?? urlInfoArray[0];
+
+                            string host = selectedUrlInfo?["host"]?.GetValue<string>() ?? "";
+                            string extra = selectedUrlInfo?["extra"]?.GetValue<string>() ?? "";
+                            if (host.Length > 0 && baseUrl.Length > 0)
+                                return host + baseUrl + extra;
+                        }
+                    }
+                }
+            }
+
+            throw new InvalidDataException("播放接口未返回有效直播流地址");
         }
     }
 
@@ -634,16 +640,15 @@ namespace LiveStreamGateway
                 }
 
                 // 3. 请求虎牙移动端 Profile 缓存接口 (带 Cookie)
-                var req = new HttpRequestMessage(HttpMethod.Get, $"https://mp.huya.com/cache.php?m=Live&do=profileRoom&roomid={roomId}&showSecret=1");
+                using var req = new HttpRequestMessage(HttpMethod.Get, $"https://mp.huya.com/cache.php?m=Live&do=profileRoom&roomid={roomId}&showSecret=1");
                 req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0");
                 req.Headers.TryAddWithoutValidation("Referer", $"https://www.huya.com/{roomId}");
                 if (!string.IsNullOrEmpty(_cookies)) req.Headers.TryAddWithoutValidation("Cookie", _cookies);
                 
-                var res = await _httpClient.SendAsync(req);
+                using var res = await _httpClient.SendAsync(req);
+                res.EnsureSuccessStatusCode();
                 var json = JsonNode.Parse(await res.Content.ReadAsStringAsync());
-
-                string status = json?["data"]?["realLiveStatus"]?.GetValue<string>() ?? "";
-                if (status != "ON") throw new Exception("Not Live (未开播)");
+                EnsureLiveProfile(json);
 
                 string liveType = json?["data"]?["liveData"]?["gameHostName"]?.GetValue<string>() ?? "";
                 if (liveType == "lol")
@@ -681,6 +686,19 @@ namespace LiveStreamGateway
             {
                 if (ex.Message.Contains("Not Live") || ex.Message.Contains("Cookie Invalid")) throw;
                 throw new Exception($"Huya Error: {ex.Message}");
+            }
+        }
+
+        internal static void EnsureLiveProfile(JsonNode? profile)
+        {
+            string? status = profile?["status"]?.ToString();
+            if (status != "200")
+                throw new InvalidDataException($"房间接口返回异常 (status={status ?? "unknown"})");
+            switch (profile?["data"]?["realLiveStatus"]?.ToString())
+            {
+                case "ON": return;
+                case "OFF": throw new Exception("Not Live (未开播)");
+                default: throw new InvalidDataException("房间接口未返回明确的直播状态");
             }
         }
     }

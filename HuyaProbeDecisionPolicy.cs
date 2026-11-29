@@ -10,13 +10,23 @@ internal static class HuyaProbeDecisionPolicy
 
     internal static HuyaLineProbeResult? SelectAlternative(string currentLineKey,
         IReadOnlyList<HuyaLineProbeResult> results, bool faultStillPresent,
-        IReadOnlySet<string> isolatedLines)
+        IReadOnlySet<string> isolatedLines, bool stalledSegmentLoss = false)
     {
         var current = results.FirstOrDefault(item => item.LineKey == currentLineKey);
-        if (!faultStillPresent || current == null || !IsQualityFailure(current)) return null;
-        return results.Where(item => item.LineKey != currentLineKey && item.Success && item.SampleCount >= 2 &&
-                double.IsFinite(item.DownloadMediaRatio) && item.DownloadMediaRatio <= 0.65 &&
+        if (current == null || !(stalledSegmentLoss || (faultStillPresent && IsQualityFailure(current)))) return null;
+        return SelectVerifiedBackup(currentLineKey, results, isolatedLines);
+    }
+
+    internal static HuyaLineProbeResult? SelectVerifiedBackup(string currentLineKey,
+        IReadOnlyList<HuyaLineProbeResult> results, IReadOnlySet<string> isolatedLines) =>
+        results.Where(item => item.LineKey != currentLineKey && IsVerifiedBackup(item) &&
                 !isolatedLines.Contains(item.LineKey))
             .OrderBy(item => item.DownloadMediaRatio).FirstOrDefault();
-    }
+
+    internal static bool IsVerifiedBackup(HuyaLineProbeResult result) =>
+        result.Success && result.SampleCount >= 2 && double.IsFinite(result.DownloadMediaRatio) &&
+        result.DownloadMediaRatio is >= 0 and <= 0.65;
+
+    internal static bool CanEndProbe(HuyaLineProbeResult result, bool isCurrent, bool stalledLoss) =>
+        isCurrent ? result.Success && !stalledLoss : IsVerifiedBackup(result);
 }

@@ -6,6 +6,8 @@
 internal sealed class HuyaChannelLineState
 {
     internal const int FailureWindowSeconds = 30;
+    // Keep confirmed loss long enough for stall detection, a manager tick and a probe batch.
+    internal const int ConfirmedLossLifetimeSeconds = 70;
     internal const int AnonymousBurstGapSeconds = 10;
     internal const int ProbeCooldownSeconds = 30;
     internal const int MinimumDwellSeconds = 90;
@@ -16,6 +18,9 @@ internal sealed class HuyaChannelLineState
     private const int MaximumRememberedSegments = 256;
     private const int MaximumRememberedLines = 64;
     private readonly List<TransportFailure> _failures = [];
+    private readonly Queue<DateTime> _expiredSkipReports = new();
+    private DateTime? _lastConfirmedLossAtUtc;
+    private HlsOutputProgress? _lastOutputAdvance;
     private readonly HashSet<string> _seenSegments = new(StringComparer.Ordinal);
     private readonly Queue<string> _seenSegmentOrder = new();
     private readonly Dictionary<string, DateTime> _isolatedLines = new(StringComparer.Ordinal);
@@ -26,6 +31,8 @@ internal sealed class HuyaChannelLineState
     private string? _lastIdentifiedFailureKey;
     private long _anonymousBurstSequence;
     private int _allBadRounds;
+    private enum TimeoutExitProbe { Unseen, Pending, Attempted }
+    private TimeoutExitProbe _timeoutExitProbe;
 
     internal HuyaChannelLineState(string sourceFingerprint)
     {
@@ -161,18 +168,78 @@ internal sealed class HuyaChannelLineState
         return _failures.Count;
     }
 
-    internal bool CanProbe(string sessionId, long generation, DateTime now, bool outputStale)
+    internal void RecordExpiredSegmentSkip(string sessionId, long generation, DateTime occurredAtUtc, DateTime now)
+    {
+        // FFmpeg's skip count is the size of one loss event. Confirm persistence from
+        // separate stderr observations, never from the number of segments in one line.
+        if (!IsCurrent(sessionId, generation) || occurredAtUtc < _sessionStartedAtUtc ||
+            occurredAtUtc > now || now - occurredAtUtc > TimeSpan.FromSeconds(FailureWindowSeconds)) return;
+        if (_lastOutputAdvance != null &&
+            _lastOutputAdvance.WrittenAtUtc - occurredAtUtc >= TimeSpan.FromSeconds(MediaRecoveryPolicy.StableOutputSeconds))
+            return;
+
+        while (_expiredSkipReports.TryPeek(out var oldest) &&
+            occurredAtUtc - oldest > TimeSpan.FromSeconds(FailureWindowSeconds))
+            _expiredSkipReports.Dequeue();
+        // Reader timestamps are ordered. Keep at most one event per second to bound
+        // duplicate logs in a burst and ignore any late/out-of-order repeat.
+        if (_expiredSkipReports.Count != 0 &&
+            occurredAtUtc - _expiredSkipReports.Last() < TimeSpan.FromSeconds(1)) return;
+        _expiredSkipReports.Enqueue(occurredAtUtc);
+        if (occurredAtUtc - _expiredSkipReports.Peek() >= TimeSpan.FromSeconds(MediaRecoveryPolicy.SustainedFaultSeconds))
+            _lastConfirmedLossAtUtc = occurredAtUtc;
+    }
+
+    internal bool HasSustainedSegmentLoss(string sessionId, long generation, DateTime now) =>
+        IsCurrent(sessionId, generation) && _lastConfirmedLossAtUtc is DateTime last && last <= now &&
+        now - last <= TimeSpan.FromSeconds(ConfirmedLossLifetimeSeconds);
+
+    internal bool HasStalledLossOutput(string sessionId, long generation, DateTime now, HlsOutputProgress? output)
+    {
+        if (!IsCurrent(sessionId, generation) || output == null ||
+            output.WrittenAtUtc < _sessionStartedAtUtc || output.WrittenAtUtc > now) return false;
+        if (_lastOutputAdvance is { } previous &&
+            (output.LastSequence < previous.LastSequence || output.WrittenAtUtc < previous.WrittenAtUtc)) return false;
+
+        if (_lastOutputAdvance == null || output.LastSequence > _lastOutputAdvance.LastSequence)
+            _lastOutputAdvance = output;
+
+        // Rewriting a playlist with the same tail does not mean new media arrived.
+        // Once the channel genuinely produces media well beyond the loss reports,
+        // don't carry that incident into a later unrelated stall.
+        var quietCutoff = _lastOutputAdvance.WrittenAtUtc.AddSeconds(-MediaRecoveryPolicy.StableOutputSeconds);
+        if (_lastConfirmedLossAtUtc <= quietCutoff)
+            _lastConfirmedLossAtUtc = null;
+        while (_expiredSkipReports.TryPeek(out var report) && report <= quietCutoff)
+            _expiredSkipReports.Dequeue();
+        return HasSustainedSegmentLoss(sessionId, generation, now) &&
+            now - _lastOutputAdvance.WrittenAtUtc >= TimeSpan.FromSeconds(MediaRecoveryPolicy.FreshOutputSeconds);
+    }
+
+    internal bool CanProbe(string sessionId, long generation, DateTime now, bool outputStale, bool continuingProbe = false)
     {
         if (!IsCurrent(sessionId, generation)) return false;
         if (SelectedAtUtc.HasValue && now < SelectedAtUtc.Value.AddSeconds(MinimumDwellSeconds)) return false;
-        if (LastProbeAtUtc.HasValue && now < LastProbeAtUtc.Value.AddSeconds(ProbeCooldownSeconds)) return false;
+        if (!continuingProbe && LastProbeAtUtc.HasValue && now < LastProbeAtUtc.Value.AddSeconds(ProbeCooldownSeconds)) return false;
         if (AllCandidatesRetryAtUtc.HasValue && now < AllCandidatesRetryAtUtc.Value) return false;
         return outputStale || RecentDistinctFailureCount(now) >= 2;
     }
 
-    /// <summary>Call once when a probe batch is actually started, not for each candidate.</summary>
-    internal void MarkProbeStarted(DateTime now)
+    // A dead process cannot recover or produce newer evidence. Remember a timely diagnosis
+    // across the shared recovery cooldown, then take a fresh measurement of the backup.
+    internal bool CanProbeTimeoutExit(DateTime exitUtc, DateTime now)
     {
+        if (_sessionStartedAtUtc is not { } started || exitUtc < started || exitUtc > now ||
+            _timeoutExitProbe == TimeoutExitProbe.Attempted) return false;
+        if (_timeoutExitProbe == TimeoutExitProbe.Unseen && now - exitUtc > TimeSpan.FromSeconds(30)) return false;
+        _timeoutExitProbe = TimeoutExitProbe.Pending;
+        return true;
+    }
+
+    /// <summary>Call once when a probe batch is actually started, not for each candidate.</summary>
+    internal void MarkProbeStarted(DateTime now, bool afterTimeoutExit = false)
+    {
+        if (afterTimeoutExit) _timeoutExitProbe = TimeoutExitProbe.Attempted;
         if (!LastProbeAtUtc.HasValue || now > LastProbeAtUtc.Value) LastProbeAtUtc = now;
     }
 
@@ -224,6 +291,10 @@ internal sealed class HuyaChannelLineState
 
     private void ClearSessionEvidence()
     {
+        _timeoutExitProbe = TimeoutExitProbe.Unseen;
+        _expiredSkipReports.Clear();
+        _lastConfirmedLossAtUtc = null;
+        _lastOutputAdvance = null;
         _failures.Clear();
         _seenSegments.Clear();
         _seenSegmentOrder.Clear();

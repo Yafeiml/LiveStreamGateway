@@ -1049,217 +1049,41 @@ app.MapGet("/jellyfin.m3u", (HttpContext context) =>
 
 // 代理并动态重新签名虎牙 HLS 播放列表的端点。由本地 FFmpeg 调用，防止 wsSecret/wsTime 签名过期返回 403。
 // 每次缓存过期后都从新签名的 Master Playlist 重新解析子列表，避免复用旧 CDN 路径造成域名重复拼接。
-app.MapGet("/huya-source/{channelId}/stream.m3u8", async (string channelId, HttpContext ctx) =>
+app.MapGet("/huya-source/{channelId}/stream.m3u8", (string channelId, HttpContext ctx) =>
 {
     SetNoStoreHeaders(ctx.Response);
-    if (!AdminAuthService.IsLoopbackRequest(ctx))
-        return Results.NotFound();
-
-    // 同一频道的 fetch -> compare -> store 必须串行，否则较慢的旧响应可能覆盖较新的媒体序列，
-    // 并把并发竞态误判成上游时间线回退。
-    var refreshLock = Globals.HuyaRefreshLocks.GetOrAdd(channelId, _ => new SemaphoreSlim(1, 1));
-    bool refreshLockTaken = false;
-    try
-    {
-        await refreshLock.WaitAsync(ctx.RequestAborted);
-        refreshLockTaken = true;
-
-        if (!Globals.Extractors.TryGetValue(channelId, out var extractor) || extractor is not HuyaExtractor huyaExtractor)
-        {
-            Console.WriteLine($"[代理错误] 找不到频道 {channelId} 的解析器。");
-            return Results.NotFound("Channel extractor not found.");
-        }
-
-        string freshUrl = huyaExtractor.GetFreshUrl();
-        if (string.IsNullOrEmpty(freshUrl))
-        {
-            Console.WriteLine($"[代理错误] 频道 {channelId} 的直播源元数据未初始化。");
-            return Results.NotFound("Huya stream metadata not initialized.");
-        }
-
-        string userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
-
-        if (Globals.M3u8Cache.TryGetValue(channelId, out var cached) &&
-            (DateTime.UtcNow - cached.FetchedAt).TotalSeconds < Globals.HUYA_M3U8_CACHE_TTL_SECONDS)
-        {
-            return Results.Content(cached.Content, "application/vnd.apple.mpegurl");
-        }
-
-        using var request = new HttpRequestMessage(HttpMethod.Get, freshUrl);
-        request.Headers.Add("User-Agent", userAgent);
-
-        using var response = await Globals.HttpClient.SendAsync(
-            request,
-            HttpCompletionOption.ResponseHeadersRead,
-            ctx.RequestAborted);
-        if (!response.IsSuccessStatusCode)
-        {
-            return HuyaProxyFailure(channelId, $"Master Playlist 返回 HTTP {(int)response.StatusCode}");
-        }
-
-        string m3u8Content = await response.Content.ReadAsStringAsync(ctx.RequestAborted);
-        Uri playlistUri = response.RequestMessage?.RequestUri ?? new Uri(freshUrl);
-
-        // 若是 Master Playlist，透明地拉取子播放列表
-        if (m3u8Content.Contains("#EXT-X-STREAM-INF"))
-        {
-            string? subPlaylistReference = FindFirstHlsVariantReference(m3u8Content);
-            if (string.IsNullOrWhiteSpace(subPlaylistReference) ||
-                !TryResolveHttpUri(playlistUri, subPlaylistReference, out var subPlaylistUri))
-            {
-                return HuyaProxyFailure(channelId, "Master Playlist 中没有有效的子播放列表");
-            }
-
-            using var subRequest = new HttpRequestMessage(HttpMethod.Get, subPlaylistUri!);
-            subRequest.Headers.Add("User-Agent", userAgent);
-
-            using var subResponse = await Globals.HttpClient.SendAsync(
-                subRequest,
-                HttpCompletionOption.ResponseHeadersRead,
-                ctx.RequestAborted);
-            if (!subResponse.IsSuccessStatusCode)
-                return HuyaProxyFailure(channelId, $"子播放列表返回 HTTP {(int)subResponse.StatusCode}");
-
-            m3u8Content = await subResponse.Content.ReadAsStringAsync(ctx.RequestAborted);
-            playlistUri = subResponse.RequestMessage?.RequestUri ?? subPlaylistUri!;
-        }
-
-        if (!m3u8Content.Contains("#EXTM3U", StringComparison.Ordinal))
-        {
-            return HuyaProxyFailure(channelId, "上游响应不是有效的 HLS 播放列表");
-        }
-
-        var currentSnapshot = HlsPlaylistContinuity.Parse(m3u8Content, playlistUri);
-        HlsContinuityAssessment continuity = HlsPlaylistContinuity.Compare(cached?.Snapshot, currentSnapshot);
-        string finalContent = RewriteHlsPlaylistUris(m3u8Content, playlistUri);
-
-        // 有跳段时补上解码边界并观察输出是否恢复；正常 last+1 前移无需标记，序号回退仍立即自愈。
-        if (continuity.RequiresDiscontinuity && !currentSnapshot.HasLeadingDiscontinuity)
-            finalContent = HlsPlaylistContinuity.InsertLeadingDiscontinuity(finalContent);
-
-        var newCacheEntry = new M3u8CacheEntry
-        {
-            Content = finalContent,
-            RawContent = m3u8Content,
-            PlaylistUri = playlistUri.GetLeftPart(UriPartial.Path),
-            FetchedAt = DateTime.UtcNow,
-            Snapshot = currentSnapshot,
-            PreviousRawContent = continuity.RequiresDiscontinuity ? cached?.RawContent ?? "" : "",
-            PreviousContent = continuity.RequiresDiscontinuity ? cached?.Content ?? "" : "",
-            // 管理器是异步消费异常信号的；在它生成快照前，FFmpeg 可能已经又拉取了一次正常清单。
-            // 单独保留最近的故障前/故障时清单，防止证据被后续缓存刷新覆盖。
-            FaultRawContent = continuity.RequiresDiscontinuity
-                ? m3u8Content
-                : cached?.FaultRawContent ?? "",
-            FaultContent = continuity.RequiresDiscontinuity
-                ? finalContent
-                : cached?.FaultContent ?? "",
-            FaultPreviousRawContent = continuity.RequiresDiscontinuity
-                ? cached?.RawContent ?? ""
-                : cached?.FaultPreviousRawContent ?? "",
-            FaultPreviousContent = continuity.RequiresDiscontinuity
-                ? cached?.Content ?? ""
-                : cached?.FaultPreviousContent ?? ""
-        };
-        Globals.M3u8Cache[channelId] = newCacheEntry;
-
-        if (continuity.RequiresDiscontinuity)
-        {
-            Console.WriteLine(
-                $"[HuyaContinuity] channel={SafeDiagnosticValue(channelId)} category={continuity.Category} " +
-                $"previousSequence={continuity.PreviousSequence?.ToString(CultureInfo.InvariantCulture) ?? "unknown"} " +
-                $"currentSequence={continuity.CurrentSequence?.ToString(CultureInfo.InvariantCulture) ?? "unknown"} " +
-                $"skipped={continuity.SkippedSegments} recovery={(continuity.RequiresImmediateRecovery ? "immediate" : "observe")}");
-            Globals.StreamManager?.ReportHuyaContinuitySignal(channelId, continuity);
-        }
-
-        return Results.Content(finalContent, "application/vnd.apple.mpegurl");
-    }
-    catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
-    {
-        return Results.StatusCode(499);
-    }
-    catch (Exception ex)
-    {
-        return HuyaProxyFailure(channelId, $"请求异常 ({ex.GetType().Name})");
-    }
-    finally
-    {
-        if (refreshLockTaken) refreshLock.Release();
-    }
+    return HuyaPlaylistEndpoint.HandleAsync(channelId, ctx, Globals.HttpClient);
 });
 
-// 动态 m3u8 代理端点：读取 FFmpeg 生成的 stream.m3u8，剥除 #EXT-X-ENDLIST 标记
-// OnDemand 模式：首次请求触发 FFmpeg 启动；后续请求更新最后访问时间，超时则自动停流
+// 播放器清单跨上游进程保留时间线，FFmpeg 的原始清单仍单独用于健康检查。
 async Task<IResult> ServeHlsManifest(string channelId, HttpContext ctx)
 {
     SetNoStoreHeaders(ctx.Response);
-    string m3u8Path = Path.Combine(Globals.HLS_FULL_PATH, channelId, "stream.m3u8");
-
-    // 检查频道是否存在且已启用
-    ChannelConfig? channelCfg;
-    string streamingMode;
+    bool onDemand;
     lock (Globals.ConfigLock)
     {
-        channelCfg = Globals.Config.Channels.FirstOrDefault(c => c.Id == channelId);
-        streamingMode = Globals.Config.StreamingMode;
+        if (!Globals.Config.Channels.Any(c => c.Id == channelId && c.Enable))
+            return Results.NotFound();
+        onDemand = string.Equals(Globals.Config.StreamingMode, "OnDemand", StringComparison.OrdinalIgnoreCase);
     }
-    if (channelCfg == null || !channelCfg.Enable)
-        return Results.NotFound();
 
-    bool isOnDemand = string.Equals(streamingMode, "OnDemand", StringComparison.OrdinalIgnoreCase);
-
-    // 【OnDemand 核心】：更新客户端最后访问时间，触发按需启动
-    if (isOnDemand)
+    var metrics = Globals.Metrics.GetOrAdd(channelId, _ => new ChannelMetrics());
+    metrics.M3u8RefreshCount++;
+    if (onDemand)
     {
-        Globals.LastClientAccessTime[channelId] = DateTime.UtcNow;
-        var m = Globals.Metrics.GetOrAdd(channelId, _ => new ChannelMetrics());
-        m.LastClientAccess = DateTime.UtcNow;
-        m.M3u8RefreshCount++;
+        var now = DateTime.UtcNow;
+        Globals.LastClientAccessTime[channelId] = now;
+        metrics.LastClientAccess = now;
+    }
+    var manager = Globals.StreamManager;
+    string? playlist = manager?.ReadPlaybackManifest(channelId);
+    if (playlist == null && onDemand && manager != null &&
+        await manager.EnsureChannelStreamingAsync(channelId, ctx.RequestAborted))
+        playlist = manager.ReadPlaybackManifest(channelId);
 
-        // 按实际会话与清单新鲜度判断，不能被停流后遗留的旧 m3u8 欺骗。
-        if (Globals.StreamManager == null)
-            return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
-
-        if (!Globals.StreamManager.IsChannelSessionRunning(channelId) ||
-            !IsFreshNonEmptyFile(m3u8Path, TimeSpan.FromSeconds(Globals.HLS_MANIFEST_FRESH_SECONDS)))
-        {
-            bool started = await Globals.StreamManager.EnsureChannelStreamingAsync(channelId, ctx.RequestAborted);
-            if (!started)
-            {
-                ctx.Response.Headers["Retry-After"] = "5";
-                return Results.StatusCode(503);
-            }
-        }
-    }
-    else
-    {
-        // AlwaysOn 模式下也记录访问指标
-        var m = Globals.Metrics.GetOrAdd(channelId, _ => new ChannelMetrics());
-        m.M3u8RefreshCount++;
-    }
-
-    if (!IsFreshNonEmptyFile(m3u8Path, TimeSpan.FromSeconds(Globals.HLS_MANIFEST_FRESH_SECONDS)))
-    {
-        ctx.Response.Headers["Retry-After"] = "2";
-        return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
-    }
-
-    try
-    {
-        // 用 FileShare.ReadWrite 避免与 FFmpeg 写入时的文件锁竞争
-        using var fs = new FileStream(m3u8Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        using var sr = new StreamReader(fs, System.Text.Encoding.UTF8);
-        string m3u8Content = sr.ReadToEnd();
-        // 关键！剥除 #EXT-X-ENDLIST，这样 Jellyfin 永远不会认为直播结束
-        m3u8Content = m3u8Content.Replace("#EXT-X-ENDLIST", "").TrimEnd();
-        return Results.Content(m3u8Content, "application/vnd.apple.mpegurl");
-    }
-    catch
-    {
-        ctx.Response.Headers["Retry-After"] = "1";
-        return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
-    }
+    if (playlist != null) return Results.Content(playlist, "application/vnd.apple.mpegurl");
+    ctx.Response.Headers["Retry-After"] = "2";
+    return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
 }
 
 app.MapGet("/p/{playbackToken}/live/{channelId}/stream.m3u8", async (string playbackToken, string channelId, HttpContext ctx) =>
@@ -1290,12 +1114,38 @@ IResult ServeHlsSegment(string channelId, string fileName, HttpContext ctx)
         channelEnabled = Globals.Config.Channels.Any(c => c.Id == channelId && c.Enable);
     if (!channelEnabled) return Results.NotFound();
 
-    string tsPath = Path.Combine(Globals.HLS_FULL_PATH, channelId, $"{fileName}.ts");
+    string sourceName = fileName + ".ts";
+    long clockOffset = 0;
+    if (fileName.StartsWith("clock-", StringComparison.Ordinal) || fileName.StartsWith("retry-", StringComparison.Ordinal))
+    {
+        if (Globals.StreamManager is not { } manager ||
+            !manager.TryGetPublishedSegment(channelId, fileName + ".ts", out sourceName, out clockOffset))
+            return Results.NotFound();
+    }
+    if (sourceName.StartsWith("retry-", StringComparison.Ordinal))
+    {
+        bool hevc = sourceName.StartsWith("retry-hevc-", StringComparison.Ordinal);
+        string prefix = hevc ? "retry-hevc-" : "retry-";
+        if (!long.TryParse(sourceName.AsSpan(prefix.Length, sourceName.Length - prefix.Length - 3),
+                NumberStyles.None, CultureInfo.InvariantCulture, out long slot))
+            return Results.NotFound();
+        var bytes = RetryMedia.GetSegment(slot, hevc);
+        if (clockOffset != 0) TimedTransportStream.Shift(bytes, clockOffset);
+        return Results.Bytes(bytes, "video/mp2t");
+    }
+    string tsPath = Path.Combine(Globals.HLS_FULL_PATH, channelId, sourceName);
     if (!File.Exists(tsPath))
     {
         return Results.NotFound();
     }
-    return Results.File(tsPath, "video/mp2t");
+    if (clockOffset == 0) return Results.File(tsPath, "video/mp2t");
+    return Results.Stream(async output =>
+    {
+        await using var input = new FileStream(tsPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
+            65536, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        ctx.Response.ContentLength = input.Length;
+        await TimedTransportStream.CopyShiftedAsync(input, output, clockOffset, ctx.RequestAborted);
+    }, "video/mp2t");
 }
 
 app.MapGet("/p/{playbackToken}/live/{channelId}/{fileName}.ts", (string playbackToken, string channelId, string fileName, HttpContext ctx) =>
@@ -1796,12 +1646,6 @@ static void SetNoStoreHeaders(HttpResponse response)
     response.Headers["Expires"] = "0";
 }
 
-static string SafeDiagnosticValue(string? value)
-{
-    string safe = (value ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
-    return safe.Length <= 180 ? safe : safe[..180];
-}
-
 static IResult BuildM3uResponse(HttpRequest request, HttpResponse response, string playbackPrefix)
 {
     SetNoStoreHeaders(response);
@@ -1864,91 +1708,6 @@ static bool IsFreshNonEmptyFile(string path, TimeSpan maxAge)
     {
         return false;
     }
-}
-
-static string? FindFirstHlsVariantReference(string playlist)
-{
-    bool expectingVariant = false;
-    foreach (string rawLine in playlist.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.None))
-    {
-        string line = rawLine.Trim().TrimStart('\uFEFF');
-        if (line.StartsWith("#EXT-X-STREAM-INF", StringComparison.OrdinalIgnoreCase))
-        {
-            expectingVariant = true;
-            continue;
-        }
-
-        if (expectingVariant && line.Length > 0 && !line.StartsWith('#'))
-            return line;
-    }
-
-    return null;
-}
-
-static bool TryResolveHttpUri(Uri baseUri, string reference, out Uri? resolvedUri)
-{
-    if (Uri.TryCreate(baseUri, reference, out var candidate) &&
-        (candidate.Scheme == Uri.UriSchemeHttp || candidate.Scheme == Uri.UriSchemeHttps))
-    {
-        resolvedUri = candidate;
-        return true;
-    }
-
-    resolvedUri = null;
-    return false;
-}
-
-static string RewriteHlsPlaylistUris(string playlist, Uri playlistUri)
-{
-    var output = new StringBuilder();
-    foreach (string rawLine in playlist.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.None))
-    {
-        string line = rawLine.Trim().TrimStart('\uFEFF');
-        if (line.Equals("#EXT-X-ENDLIST", StringComparison.OrdinalIgnoreCase))
-            continue;
-
-        if (line.Length > 0 && !line.StartsWith('#'))
-        {
-            output.AppendLine(TryResolveHttpUri(playlistUri, line, out var resolved)
-                ? resolved!.AbsoluteUri
-                : line);
-            continue;
-        }
-
-        const string uriMarker = "URI=\"";
-        int markerIndex = line.IndexOf(uriMarker, StringComparison.OrdinalIgnoreCase);
-        if (markerIndex >= 0)
-        {
-            int valueStart = markerIndex + uriMarker.Length;
-            int valueEnd = line.IndexOf('"', valueStart);
-            if (valueEnd > valueStart)
-            {
-                string reference = line[valueStart..valueEnd];
-                if (TryResolveHttpUri(playlistUri, reference, out var resolved))
-                    line = string.Concat(line.AsSpan(0, valueStart), resolved!.AbsoluteUri, line.AsSpan(valueEnd));
-            }
-        }
-
-        output.AppendLine(line);
-    }
-
-    return output.ToString();
-}
-
-static IResult HuyaProxyFailure(string channelId, string reason)
-{
-    Console.WriteLine($"[代理错误] 频道 {channelId}: {reason}");
-    if (Globals.M3u8Cache.TryGetValue(channelId, out var cached))
-    {
-        double ageSeconds = (DateTime.UtcNow - cached.FetchedAt).TotalSeconds;
-        if (ageSeconds <= Globals.HUYA_STALE_CACHE_MAX_SECONDS)
-        {
-            Console.WriteLine($"[代理降级] 频道 {channelId} 使用 {ageSeconds:F1} 秒前的播放列表");
-            return Results.Content(cached.Content, "application/vnd.apple.mpegurl");
-        }
-    }
-
-    return Results.StatusCode(StatusCodes.Status502BadGateway);
 }
 
 static void ShowError(string message)
@@ -2368,10 +2127,12 @@ public sealed record MediaFaultSignal(
     bool RequiresImmediateRecovery,
     int Weight = 1,
     string? SegmentIdentity = null,
-    long RouteGeneration = 0);
+    long RouteGeneration = 0,
+    bool ExpiredFromPlaylist = false);
 
 public class M3u8CacheEntry
 {
+    internal DateTime LastPlaylistLogUtc { get; init; }
     public string Content { get; set; } = "";
     public string RawContent { get; set; } = "";
     public string PreviousContent { get; set; } = "";
@@ -2418,7 +2179,7 @@ public class ChannelMetrics
 
 public static class Globals
 {
-    public const string APP_VERSION = "v1.7.2";
+    public const string APP_VERSION = "v1.7.3";
     public const int HTTP_PORT = 9898;
     public const string HLS_DIR = "hls_stream";
     public const int HLS_MANIFEST_FRESH_SECONDS = 30;
@@ -2840,8 +2601,11 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
     private sealed record PendingMediaRecovery(
         MediaFaultSignal Signal, DateTime RetryAtUtc, HlsOutputProgress? OutputBaseline, DateTime LastSeenAtUtc);
 
-    public StreamManagerService()
+    public StreamManagerService() : this(CreateHuyaProbeClient()) { }
+
+    internal StreamManagerService(HttpClient huyaProbeClient)
     {
+        _huyaProbeClient = huyaProbeClient;
         Globals.StreamManager = this;
     }
 
@@ -2995,6 +2759,7 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
     /// <summary>删除频道时调用：停止会话并清理目录和缓存</summary>
     public async Task StopAndCleanChannelAsync(string channelId)
     {
+        _playback.TryRemove(channelId, out _);
         await StopSessionAsync(channelId);
         Globals.CancelContinuityRecovery(channelId, clearDegraded: true);
         string dir = Path.Combine(Globals.HLS_FULL_PATH, channelId);
@@ -3026,13 +2791,13 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
         catch { }
     }
 
-    private static void CleanupOldHlsArtifacts(string channelDir)
+    private void CleanupOldHlsArtifacts(string channelDir)
     {
         try
         {
             if (!Directory.Exists(channelDir)) return;
 
-            var referencedSegments = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var referencedSegments = GetRetainedPlaybackFiles(Path.GetFileName(channelDir));
             string playlistPath = Path.Combine(channelDir, "stream.m3u8");
             if (File.Exists(playlistPath))
             {
@@ -3101,6 +2866,14 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
             {
                 RecordHuyaTransportFailure(signal);
                 continue;
+            }
+
+            if (signal.Kind == MediaFaultKind.SegmentSkip && signal.ExpiredFromPlaylist &&
+                _huyaLineStates.TryGetValue(signal.ChannelId, out var lineState))
+            {
+                lock (lineState)
+                    lineState.RecordExpiredSegmentSkip(signal.SessionId, signal.RouteGeneration,
+                        signal.OccurredAtUtc, DateTime.UtcNow);
             }
 
             Globals.RecordContinuitySignal(signal.ChannelId, signal.Category);
@@ -3381,6 +3154,7 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
                 // -- 频道已禁用 --
                 if (!channel.Enable)
                 {
+                    _playback.TryRemove(channel.Id, out _);
                     Globals.CancelContinuityRecovery(channel.Id, clearDegraded: true);
                     if (hasSession)
                     {
@@ -3396,26 +3170,16 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
                 }
 
                 // -- OnDemand 模式：检查是否超过空闲超时 --
-                if (isOnDemand && hasSession)
+                bool hasViewer = isOnDemand && HasRecentClient(channel.Id, idleTimeoutSeconds);
+                if (isOnDemand && !hasViewer && (hasSession || HasRecentPlaybackViewer(channel.Id)))
                 {
-                    bool hasRecentClient = false;
-                    if (Globals.LastClientAccessTime.TryGetValue(channel.Id, out var lastAccess))
-                        hasRecentClient = (DateTime.UtcNow - lastAccess).TotalSeconds < idleTimeoutSeconds;
-
-                    if (!hasRecentClient)
-                    {
-                        Globals.CancelContinuityRecovery(channel.Id, clearDegraded: true);
-                        Globals.UpdateStatus(channel.Id, "已开播", ConsoleColor.Cyan);
-                        Globals.UpdateState(channel.Id, ChannelState.Ready);
-                        await StopSessionAsync(channel.Id);
-                        hasSession = false;
-                        session = null;
-                        continue;
-                    }
+                    await StopIdlePlaybackAsync(channel.Id, idleTimeoutSeconds, stoppingToken);
+                    continue;
                 }
 
                 // -- OnDemand 模式且无推流会话：轻量探测主播开播状态（已开播/未开播）--
-                if (isOnDemand && !hasSession)
+                bool resumeForViewer = hasViewer && HasRecentPlaybackViewer(channel.Id);
+                if (isOnDemand && !hasSession && !resumeForViewer)
                 {
                     var currentState = Globals.GetState(channel.Id);
                     if (currentState is ChannelState.Ready or ChannelState.Offline or ChannelState.Disabled)
@@ -3427,43 +3191,14 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
 
                         if (needProbe)
                         {
-                            _lastProbeTimes[channel.Id] = DateTime.UtcNow;
-                            var (probeUrl, probeErr) = await GetSourceStreamUrlAsync(channel, stoppingToken);
-                            bool isOfflineResult = IsOfflineResult(probeErr);
-                            Globals.RecordProbe(channel.Id, isOfflineResult);
-                            if (!string.IsNullOrEmpty(probeUrl))
-                            {
-                                Globals.UpdateState(channel.Id, ChannelState.Ready);
-                                Globals.UpdateStatus(channel.Id, "已开播", ConsoleColor.Cyan);
-                                status.RetryCount = 0;
-                            }
-                            else if (isOfflineResult)
-                            {
-                                Globals.UpdateState(channel.Id, ChannelState.Offline);
-                                Globals.UpdateStatus(channel.Id, "未开播", ConsoleColor.DarkYellow);
-                                status.RetryCount = 0;
-                            }
-                            else if (IsAuthenticationError(probeErr))
-                            {
-                                Globals.RecordError(channel.Id);
-                                Globals.UpdateState(channel.Id, ChannelState.Error);
-                                Globals.UpdateStatus(channel.Id, "Cookie失效或需登录", ConsoleColor.Red);
-                            }
-                            else
-                            {
-                                Globals.RecordError(channel.Id);
-                                string diagnostic = string.IsNullOrWhiteSpace(probeErr) ? "直播源解析失败" : probeErr;
-                                Globals.UpdateState(channel.Id, ChannelState.Error);
-                                Globals.UpdateStatus(channel.Id, diagnostic, ConsoleColor.Red);
-                                LogLifecycle(channel.Id, "source-unavailable", $"category=extractor reason={diagnostic}");
-                            }
+                            await ProbeIdleChannelAsync(channel, status, stoppingToken);
                         }
                     }
                     continue;
                 }
 
-                // -- AlwaysOn 模式：没有会话则需要启动 --
-                if (!isOnDemand && !hasSession)
+                // 常驻频道和仍有人观看重试画面的按需频道都由后台恢复。
+                if (!hasSession && (!isOnDemand || resumeForViewer))
                 {
                     var currentState = Globals.GetState(channel.Id);
                     var metrics = Globals.Metrics.GetOrAdd(channel.Id, _ => new ChannelMetrics());
@@ -3494,11 +3229,11 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
                 if (hasSession && session != null)
                 {
                     if (!SessionHasExited(session) &&
-                        TryScheduleHuyaProbe(channel, session, IsOutputStale(channel.Id, session, DateTime.UtcNow)))
+                        TryScheduleHuyaProbe(channel, session))
                         continue;
                     if (SessionHasExited(session))
                     {
-                        await TryRecoverChannelAsync(channel, session, "ffmpeg-exited", stoppingToken);
+                        await RecoverExitedChannelAsync(channel, session, stoppingToken);
                     }
                     else
                     {
@@ -3626,6 +3361,14 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
                     if (requestCancelled.IsCancellationRequested) return false;
                 }
 
+                // 已绑定的虎牙会话由巡检统一处置。播放器重试不能取消正在进行的退出或停滞探测。
+                if (existingSession.RouteGeneration > 0 &&
+                    string.Equals(channel.Platform, "huya", StringComparison.OrdinalIgnoreCase))
+                {
+                    NotifyConfigChanged();
+                    return false;
+                }
+
                 // 退出进程或长时间不再更新清单：先完整释放，再启动新时间轴。
                 await StopSessionAsync(channelId);
             }
@@ -3647,6 +3390,71 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
             startLock.Release();
         }
     }
+
+    private async Task StopIdlePlaybackAsync(string channelId, int idleTimeoutSeconds, CancellationToken token)
+    {
+        var gate = _startupLocks.GetOrAdd(channelId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(token);
+        try
+        {
+            if (HasRecentClient(channelId, idleTimeoutSeconds)) return;
+            EndPlayback(channelId);
+            if (!_sessions.ContainsKey(channelId)) return;
+            Globals.CancelContinuityRecovery(channelId, clearDegraded: true);
+            Globals.UpdateStatus(channelId, "已开播", ConsoleColor.Cyan);
+            Globals.UpdateState(channelId, ChannelState.Ready);
+            await StopSessionAsync(channelId);
+        }
+        finally { gate.Release(); }
+    }
+
+    private async Task ProbeIdleChannelAsync(ChannelConfig channel, ChannelStatus status, CancellationToken token)
+    {
+        var lastRequest = Globals.LastClientAccessTime.GetValueOrDefault(channel.Id);
+        _lastProbeTimes[channel.Id] = DateTime.UtcNow;
+        var (probeUrl, probeErr) = await GetSourceStreamUrlAsync(channel, token);
+        var gate = _startupLocks.GetOrAdd(channel.Id, _ => new SemaphoreSlim(1, 1));
+        if (!gate.Wait(0)) return;
+        try
+        {
+            // 首次调台可能已在轻量探测期间启动。该次旧探测不能结束新的播放。
+            if (_sessions.ContainsKey(channel.Id) || lastRequest != Globals.LastClientAccessTime.GetValueOrDefault(channel.Id)) return;
+            bool isOfflineResult = IsOfflineResult(probeErr);
+            Globals.RecordProbe(channel.Id, isOfflineResult);
+            if (!string.IsNullOrEmpty(probeUrl))
+            {
+                Globals.UpdateState(channel.Id, ChannelState.Ready);
+                Globals.UpdateStatus(channel.Id, "已开播", ConsoleColor.Cyan);
+                status.RetryCount = 0;
+            }
+            else if (isOfflineResult)
+            {
+                EndPlayback(channel.Id);
+                Globals.UpdateState(channel.Id, ChannelState.Offline);
+                Globals.UpdateStatus(channel.Id, "未开播", ConsoleColor.DarkYellow);
+                status.RetryCount = 0;
+            }
+            else if (IsAuthenticationError(probeErr))
+            {
+                Globals.RecordError(channel.Id);
+                Globals.UpdateState(channel.Id, ChannelState.Error);
+                Globals.UpdateStatus(channel.Id, "Cookie失效或需登录", ConsoleColor.Red);
+            }
+            else
+            {
+                Globals.RecordError(channel.Id);
+                string diagnostic = string.IsNullOrWhiteSpace(probeErr) ? "直播源解析失败" : probeErr;
+                Globals.UpdateState(channel.Id, ChannelState.Error);
+                Globals.UpdateStatus(channel.Id, diagnostic, ConsoleColor.Red);
+                LogLifecycle(channel.Id, "source-unavailable", $"category=extractor reason={diagnostic}");
+            }
+        }
+        finally { gate.Release(); }
+    }
+
+    private static bool HasRecentClient(string channelId, int idleTimeoutSeconds) =>
+        Globals.LastClientAccessTime.TryGetValue(channelId, out var lastAccess) &&
+        (DateTime.UtcNow - lastAccess).TotalSeconds < idleTimeoutSeconds;
 
     private static void MarkChannelStreaming(string channelId)
     {
@@ -3670,12 +3478,12 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
         while (DateTime.UtcNow < deadline)
         {
             if (cancellationToken.IsCancellationRequested) return false;
-            if (IsManifestFresh(m3u8Path)) return true;
             if (!IsChannelSessionRunning(channelId)) return false;
+            if (IsManifestFresh(m3u8Path)) return true;
             await Task.Delay(250, cancellationToken);
         }
 
-        return IsManifestFresh(m3u8Path);
+        return IsChannelSessionRunning(channelId) && IsManifestFresh(m3u8Path);
     }
 
     private static bool IsManifestFresh(string m3u8Path)
@@ -3757,6 +3565,7 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
 
             if (isOfflineResult)
             {
+                EndPlayback(channel.Id);
                 errorMsg = "未开播";
                 color = ConsoleColor.DarkYellow;
                 retryInc = false;
@@ -3883,7 +3692,8 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
         string? sessionId = null, long routeGeneration = 0)
     {
         string m3u8Path = Path.Combine(channelHlsDir, "stream.m3u8");
-        string segmentPath = Path.Combine(channelHlsDir, "segment_%010d.ts");
+        sessionId ??= Guid.NewGuid().ToString("N");
+        string segmentPath = Path.Combine(channelHlsDir, $"segment_{sessionId}_%010d.ts");
         string userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
         string referer = (platform ?? "").ToLower() switch
@@ -3918,10 +3728,10 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
             "-i", sourceStreamUrl,
             "-c:v", "copy", "-c:a", "copy", "-sn",
             "-f", "hls", "-hls_time", "3", "-hls_list_size", "15",
-            "-hls_allow_cache", "0", "-hls_delete_threshold", "10",
+            "-hls_allow_cache", "0",
             "-hls_start_number_source", "epoch",
             "-hls_segment_filename", segmentPath,
-            "-hls_flags", "delete_segments+temp_file+discont_start+program_date_time",
+            "-hls_flags", "temp_file+discont_start+program_date_time",
             m3u8Path
         ];
         foreach (string argument in arguments)
@@ -4373,7 +4183,7 @@ public sealed class StreamingSession : IAsyncDisposable
         @"timestamp discontinuity.*?:\s*(?<delta>-?\d+)\s*,\s*new offset[=:]\s*(?<offset>-?\d+)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex SegmentSkipRegex = new(
-        @"skipping\s+(?<count>\d+)\s+segments?\s+ahead",
+        @"\bskipping\s+(?<count>\d+)\s+segments?\s+ahead\b(?<expired>,\s*expired from playlists?\b)?",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex NonMonotonicDtsRegex = new(
         @"Non-monotonic DTS.*?previous:\s*(?<previous>-?\d+)\s*,\s*current:\s*(?<current>-?\d+)",
@@ -4389,6 +4199,7 @@ public sealed class StreamingSession : IAsyncDisposable
     private readonly int _processId;
     private readonly Action<MediaFaultSignal> _faultSink;
     private readonly MediaTransportFaultParser _transportFaultParser = new();
+    private readonly HuyaPlaylistExitEvidence _playlistExitEvidence = new();
     private readonly StreamWriter _logWriter;
     private readonly SemaphoreSlim _logSemaphore;
     private readonly CancellationTokenSource _cts;
@@ -4438,6 +4249,7 @@ public sealed class StreamingSession : IAsyncDisposable
                 if (inspectMediaFaults)
                 {
                     RecordRecentStderr(line);
+                    if (RouteGeneration > 0) _playlistExitEvidence.Observe(line, DateTime.UtcNow);
                     InspectMediaFaultLine(line);
                 }
 
@@ -4515,6 +4327,23 @@ public sealed class StreamingSession : IAsyncDisposable
 
     public string GetRecentStderrTail() => string.Join(Environment.NewLine, _recentStderrLines.ToArray());
 
+    internal async Task<bool> HasHuyaPlaylistTimeoutExitAsync(CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        try
+        {
+            if (RouteGeneration <= 0 || !Process.HasExited) return false;
+            var exit = Process.ExitTime.ToUniversalTime();
+            int code = Process.ExitCode;
+            // The OS can signal exit before stderr delivers the final HLS messages.
+            // A stuck pipe or writer must not hold up the manager's normal recovery.
+            await _stderrTask.WaitAsync(TimeSpan.FromSeconds(1), token).ConfigureAwait(false);
+            return _playlistExitEvidence.MatchesExit(exit, code);
+        }
+        catch (TimeoutException) { return false; }
+        catch (InvalidOperationException) { return false; } // Detached or concurrently disposed.
+    }
+
     private void InspectMediaFaultLine(string line)
     {
         try
@@ -4543,16 +4372,15 @@ public sealed class StreamingSession : IAsyncDisposable
                 return;
             }
 
-            Match skipMatch = SegmentSkipRegex.Match(line);
-            if (skipMatch.Success &&
-                int.TryParse(skipMatch.Groups["count"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int count))
+            if (TryParseSegmentSkip(line, out int count, out bool expired))
             {
                 PublishFault(
                     MediaFaultKind.SegmentSkip,
                     "segment-skip",
                     $"skippedSegments={count}",
                     immediate: false,
-                    weight: Math.Max(1, count));
+                    weight: count,
+                    expiredFromPlaylist: expired);
                 return;
             }
 
@@ -4573,13 +4401,22 @@ public sealed class StreamingSession : IAsyncDisposable
         catch { }
     }
 
+    internal static bool TryParseSegmentSkip(string line, out int count, out bool expired)
+    {
+        Match match = SegmentSkipRegex.Match(line);
+        expired = match.Groups["expired"].Success;
+        return int.TryParse(match.Groups["count"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out count) &&
+            count > 0;
+    }
+
     private void PublishFault(
         MediaFaultKind kind,
         string category,
         string detail,
         bool immediate,
         int weight,
-        string? segmentIdentity = null)
+        string? segmentIdentity = null,
+        bool expiredFromPlaylist = false)
     {
         try
         {
@@ -4594,7 +4431,8 @@ public sealed class StreamingSession : IAsyncDisposable
                 immediate,
                 weight,
                 segmentIdentity,
-                RouteGeneration));
+                RouteGeneration,
+                expiredFromPlaylist));
         }
         catch { }
     }

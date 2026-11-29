@@ -4,6 +4,93 @@ public class HuyaFailoverPolicyTests
 {
     private static readonly DateTime Start = new(2026, 11, 13, 12, 0, 0, DateTimeKind.Utc);
 
+    [Theory]
+    [InlineData("[hls @ abc] skipping 1 segments ahead, expired from playlists", 1, true)]
+    [InlineData("skipping 8 segments ahead, expired from playlists", 8, true)]
+    [InlineData("skipping 2 segments ahead", 2, false)]
+    [InlineData("skipping 3 segments ahead for another reason", 3, false)]
+    public void ReaderDistinguishesExpiredSkipsFromOtherSkipNotifications(string line, int count, bool expired)
+    {
+        Assert.True(StreamingSession.TryParseSegmentSkip(line, out int actualCount, out bool actualExpired));
+        Assert.Equal(count, actualCount);
+        Assert.Equal(expired, actualExpired);
+    }
+
+    [Fact]
+    public void ExpiredSkipEvidenceRequiresSeparateReportsWithinOneWindow()
+    {
+        var state = State();
+        void Record(int seconds) =>
+            state.RecordExpiredSegmentSkip(state.SessionId, state.Generation, At(seconds), At(seconds));
+        bool Sustained(int seconds) => state.HasSustainedSegmentLoss(state.SessionId, state.Generation, At(seconds));
+        Record(40);
+        Record(40);
+        Record(43);
+        Assert.False(Sustained(43));
+        Record(74); // More than 30 seconds since even the most recent skip.
+        Assert.False(Sustained(74));
+        Record(79);
+        Assert.True(Sustained(79));
+        Assert.True(Sustained(149)); // Sufficient time for a stalled output and a bounded network probe.
+        Assert.False(Sustained(150));
+    }
+
+    [Fact]
+    public void OldGenerationSessionAndInvalidReportTimesCannotConfirmLoss()
+    {
+        var state = State();
+        long generation = state.BindSession("new", "tx", At(100));
+        state.RecordExpiredSegmentSkip("new", generation, At(105), At(105));
+        state.RecordExpiredSegmentSkip("session-1", generation, At(110), At(110));
+        state.RecordExpiredSegmentSkip("new", generation - 1, At(110), At(110));
+        state.RecordExpiredSegmentSkip("new", generation, At(130), At(115));
+        state.RecordExpiredSegmentSkip("new", generation, At(99), At(115));
+        state.RecordExpiredSegmentSkip("new", generation, At(115), At(149));
+        Assert.False(state.HasSustainedSegmentLoss("new", generation, At(120)));
+        state.RecordExpiredSegmentSkip("new", generation, At(110), At(110));
+        Assert.True(state.HasSustainedSegmentLoss("new", generation, At(120)));
+        long next = state.BindSession("another", "tx", At(121));
+        Assert.False(state.HasSustainedSegmentLoss("another", next, At(121)));
+        Assert.False(state.HasSustainedSegmentLoss("new", generation, At(121)));
+    }
+
+    [Fact]
+    public void ARecoveredIsolatedSkipCannotBePairedWithANewIncident()
+    {
+        var state = State();
+        state.RecordExpiredSegmentSkip("session-1", state.Generation, At(100), At(100));
+        Assert.False(state.HasStalledLossOutput("session-1", state.Generation, At(116), new(22, At(116))));
+        state.RecordExpiredSegmentSkip("session-1", state.Generation, At(100), At(117)); // Late duplicate.
+        state.RecordExpiredSegmentSkip("session-1", state.Generation, At(122), At(122));
+        Assert.False(state.HasStalledLossOutput("session-1", state.Generation, At(127), new(22, At(127))));
+        state.RecordExpiredSegmentSkip("session-1", state.Generation, At(128), At(128));
+        Assert.True(state.HasStalledLossOutput("session-1", state.Generation, At(128), new(22, At(128))));
+    }
+
+    [Fact]
+    public void ConfirmedLossRequiresAValidStalledSequenceAndClearsAfterProgress()
+    {
+        var state = State();
+        string session = "new";
+        long generation = state.BindSession(session, "tx", At(95));
+        bool Stalled(int now, long seq, int mtime) =>
+            state.HasStalledLossOutput(session, generation, At(now), new HlsOutputProgress(seq, At(mtime)));
+        state.RecordExpiredSegmentSkip(session, generation, At(100), At(100));
+        Assert.False(Stalled(100, 10, 96)); // Baseline even while healthy.
+        state.RecordExpiredSegmentSkip(session, generation, At(105), At(105));
+        Assert.False(Stalled(105, 10, 105)); // Fresh rewrite did not reset last progress (96).
+        Assert.True(Stalled(106, 10, 106));
+        Assert.False(state.HasStalledLossOutput(session, generation, At(111), null));
+        Assert.False(Stalled(111, 11, 94));  // Old session file.
+        Assert.False(Stalled(111, 13, 116)); // Future sample.
+        Assert.False(Stalled(111, 9, 111));  // Regressed sequence.
+        Assert.True(Stalled(111, 10, 111));  // Invalid reads did not change the baseline.
+        Assert.False(Stalled(112, 11, 112)); // One new segment: abandon a switch now.
+        Assert.False(Stalled(120, 12, 120)); // 15 s of progress beyond the confirmed skips.
+        Assert.False(Stalled(135, 12, 135)); // A later stall needs new evidence.
+        Assert.False(state.HasSustainedSegmentLoss(session, generation, At(135)));
+    }
+
     [Fact]
     public void OneFragmentWithSeveralReports_DoesNotQualifyForProbe()
     {
@@ -170,6 +257,47 @@ public class HuyaFailoverPolicyTests
         state.MarkProbeStarted(At(90));
         Assert.False(state.CanProbe("session-1", state.Generation, At(119), true));
         Assert.True(state.CanProbe("session-1", state.Generation, At(120), true));
+    }
+
+    [Fact]
+    public void TimeoutExitRecognizedDuringRecoveryCooldown_CanProbeOnceWhenBudgetReopens()
+    {
+        var state = State();
+        var budget = new AutomaticRecoveryBudget();
+        Assert.True(budget.TryAcquire("previous", At(100), out _));
+        state.BindSession("restarted", "tx", At(100));
+
+        var exit = At(120);
+        Assert.True(state.CanProbeTimeoutExit(exit, At(125)));
+        Assert.False(budget.TryAcquire("restarted", At(125), out var retry));
+        Assert.Equal(At(190), retry);
+        Assert.True(state.CanProbeTimeoutExit(exit, retry));
+        Assert.True(state.CanProbe("restarted", state.Generation, retry, true, continuingProbe: true));
+        state.MarkProbeStarted(retry, afterTimeoutExit: true);
+        Assert.False(state.CanProbeTimeoutExit(exit, retry));
+        Assert.Equal(At(100), budget.LastActionAtUtc);
+    }
+
+    [Fact]
+    public void TimeoutExitFirstObservation_RequiresCurrentSessionAndRecentExit()
+    {
+        var state = State();
+        Assert.False(state.CanProbeTimeoutExit(At(100), At(99)));
+        Assert.False(state.CanProbeTimeoutExit(At(100), At(131)));
+        Assert.False(state.CanProbeTimeoutExit(At(100), At(160)));
+        Assert.True(state.CanProbeTimeoutExit(At(180), At(210)));
+
+        state.BindSession("new", "tx", At(220));
+        Assert.False(state.CanProbeTimeoutExit(At(180), At(221)));
+        Assert.False(state.CanProbeTimeoutExit(At(221), At(252)));
+        Assert.True(state.CanProbeTimeoutExit(At(270), At(271)));
+        state.MarkProbeStarted(At(271), afterTimeoutExit: true);
+        Assert.False(state.CanProbeTimeoutExit(At(270), At(272)));
+
+        state.ResetSource("other");
+        Assert.False(state.CanProbeTimeoutExit(At(270), At(272)));
+        state.BindSession("other-session", "al", At(273));
+        Assert.True(state.CanProbeTimeoutExit(At(275), At(276)));
     }
 
     [Fact]

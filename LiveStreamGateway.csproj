@@ -7,9 +7,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <ServerGarbageCollection>true</ServerGarbageCollection>
-    <Version>1.7.2</Version>
-    <AssemblyVersion>1.7.2</AssemblyVersion>
-    <FileVersion>1.7.2</FileVersion>
+    <Version>1.7.3</Version>
+    <AssemblyVersion>1.7.3</AssemblyVersion>
+    <FileVersion>1.7.3</FileVersion>
     <ApplicationIcon>assets\LiveStreamGateway.ico</ApplicationIcon>
     <DefaultItemExcludes>$(DefaultItemExcludes);dist\**;tests\**</DefaultItemExcludes>
   </PropertyGroup>
@@ -23,6 +23,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="assets\LiveStreamGateway.ico" LogicalName="LiveStreamGateway.AppIcon.ico" />
+    <EmbeddedResource Include="assets\retry*.ts" LogicalName="LiveStreamGateway.%(Filename)%(Extension)" />
     <Content Update="config.example.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>

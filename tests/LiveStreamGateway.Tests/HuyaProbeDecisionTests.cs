@@ -13,6 +13,23 @@ public sealed class HuyaProbeDecisionTests
             [Result("TX", true, ratio: 0.5), Result("AL", true, ratio: 0.1)], true, new HashSet<string>()));
 
     [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void HealthyCurrentSampleOnlyEndsProbingWhenProductionIsHealthy(bool stalledLoss, bool stop)
+    {
+        Assert.Equal(stop, HuyaProbeDecisionPolicy.CanEndProbe(Result("TX", true), true, stalledLoss));
+        Assert.True(HuyaProbeDecisionPolicy.CanEndProbe(Result("AL", true), false, stalledLoss));
+        Assert.False(HuyaProbeDecisionPolicy.CanEndProbe(Result("AL", true, ratio: 0.7), false, stalledLoss));
+    }
+
+    [Fact]
+    public void ProductionLossStillRequiresACompleteVerifiedNonIsolatedBackup() =>
+        Assert.Null(HuyaProbeDecisionPolicy.SelectAlternative("TX",
+            [Result("TX", false, "UnsafePlaylistUri"), Result("AL", true, samples: 1),
+             Result("HW", true, ratio: 0.7), Result("HS", true), Result("OTHER", false, "UnsafeUri")],
+            false, new HashSet<string> { "HS" }, stalledSegmentLoss: true));
+
+    [Theory]
     [InlineData("UnsupportedPlaylist")]
     [InlineData("UnsafeUri")]
     [InlineData("UnsafeRedirect")]

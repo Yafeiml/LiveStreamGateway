@@ -1,6 +1,9 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Net;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Text.Json.Nodes;
 using LiveStreamGateway;
 
 namespace LiveStreamGateway.Tests;
@@ -10,6 +13,41 @@ public sealed class HuyaRecoveryIntegrationTests
 {
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(10);
     private static readonly DateTime Clock = new(2026, 11, 13, 12, 0, 0, DateTimeKind.Utc);
+
+    [Fact]
+    public async Task IdleStopRechecksViewerAfterConcurrentTuneIn()
+    {
+        await using var scope = new RecoveryTestScope();
+        var session = scope.InstallSentinelSession("viewer", DateTime.UtcNow);
+        var gate = PrivateDictionary<SemaphoreSlim>(scope.Service, "_startupLocks")
+            .GetOrAdd(scope.Channel.Id, _ => new(1, 1));
+        await gate.WaitAsync(TestContext.Current.CancellationToken);
+        Task stop;
+        try
+        {
+            stop = (Task)PrivateMethod("StopIdlePlaybackAsync").Invoke(scope.Service,
+                [scope.Channel.Id, 60, TestContext.Current.CancellationToken])!;
+            Assert.False(stop.IsCompleted);
+            Globals.LastClientAccessTime[scope.Channel.Id] = DateTime.UtcNow;
+        }
+        finally { gate.Release(); }
+        await stop.WaitAsync(TestTimeout, TestContext.Current.CancellationToken);
+        Assert.Same(session, GetSessions(scope.Service)[scope.Channel.Id]);
+    }
+
+    [Fact]
+    public async Task DelayedOfflineProbeCannotEndChannelThatTunedInMeanwhile()
+    {
+        await using var scope = new RecoveryTestScope();
+        var probe = (Task)PrivateMethod("ProbeIdleChannelAsync").Invoke(scope.Service,
+            [scope.Channel, scope.Status, TestContext.Current.CancellationToken])!;
+        await scope.Extractor.Entered.WaitAsync(TestTimeout, TestContext.Current.CancellationToken);
+        Globals.LastClientAccessTime[scope.Channel.Id] = DateTime.UtcNow;
+        Globals.UpdateState(scope.Channel.Id, ChannelState.Starting);
+        scope.Extractor.ReportOffline();
+        await probe.WaitAsync(TestTimeout, TestContext.Current.CancellationToken);
+        Assert.Equal(ChannelState.Starting, Globals.GetState(scope.Channel.Id));
+    }
 
     [Theory]
     [InlineData(0, 0, true)]
@@ -162,16 +200,29 @@ public sealed class HuyaRecoveryIntegrationTests
         Assert.Empty(Directory.EnumerateFiles(scope.ChannelDirectory, "ffmpeg*.log"));
     }
 
-    [Fact]
-    public async Task VerifiedAlternative_CommitsOneSwitchAndStopsOldSessionWithoutLaunchingFfmpeg()
+    [Theory]
+    [InlineData("LengthMismatch")]
+    [InlineData("UnsafePlaylistUri")]
+    [InlineData("Healthy")]
+    public async Task VerifiedAlternative_CommitsOneSwitchAndStopsOldSessionWithoutLaunchingFfmpeg(string currentResult)
     {
         CancellationToken testCancellation = TestContext.Current.CancellationToken;
         await using var scope = new RecoveryTestScope();
         var fixture = InstallFreshSwitchFixture(scope);
+        if (currentResult != "LengthMismatch")
+        {
+            DateTime now = DateTime.UtcNow;
+            int stallSeconds = currentResult == "UnsafePlaylistUri" ? 12 : 33;
+            DateTime lastOutput = now.AddSeconds(-stallSeconds);
+            RecordExpiredSkips(fixture, lastOutput, lastOutput.AddSeconds(6));
+            // Maxixi also stalled for 10-19 seconds at a time, before the 30-second
+            // generic process-rebuild threshold. Both cases need a validated backup.
+            WriteManifest(scope, 100, lastOutput);
+        }
         using var extractor = new DisposableHuyaExtractor();
         using var cancellation = new CancellationTokenSource();
         InstallCompletedProbe(scope, fixture.Session, fixture.Generation, fixture.Candidates,
-            SuccessfulAlternativeResults(fixture.Candidates), extractor, cancellation);
+            SuccessfulAlternativeResults(fixture.Candidates, currentResult), extractor, cancellation);
 
         await ProcessProbesAsync(scope, testCancellation).WaitAsync(TestTimeout, testCancellation);
 
@@ -180,6 +231,7 @@ public sealed class HuyaRecoveryIntegrationTests
         // extractor: no real HTTP request or positive FFmpeg launch is being claimed.
         Assert.Equal(fixture.Candidates[1].Key, fixture.State.SelectedLineKey);
         Assert.Equal(fixture.Generation + 1, fixture.State.Generation);
+        Assert.True(fixture.State.IsLineIsolated(fixture.Candidates[0].Key, DateTime.UtcNow));
         Assert.Empty(GetSessions(scope.Service));
         Assert.NotNull(scope.Budget.LastActionAtUtc);
         Assert.Equal(1, BudgetActionCount(scope.Budget));
@@ -222,16 +274,29 @@ public sealed class HuyaRecoveryIntegrationTests
         Assert.Same(fixture.Session, GetSessions(scope.Service)[scope.Channel.Id]);
     }
 
-    [Fact]
-    public async Task FaultClearedWhileWaitingForCommit_DoesNotSwitchOrConsumeBudget()
+    [Theory]
+    [InlineData("LengthMismatch")]
+    [InlineData("UnsafePlaylistUri")]
+    [InlineData("Healthy")]
+    public async Task FaultClearedWhileWaitingForCommit_DoesNotSwitchOrConsumeBudget(string currentResult)
     {
         CancellationToken testCancellation = TestContext.Current.CancellationToken;
         await using var scope = new RecoveryTestScope();
         var fixture = InstallFreshSwitchFixture(scope);
+        DateTime now = DateTime.UtcNow;
+        WriteManifest(scope, 99, now.AddSeconds(-40));
+        if (currentResult != "LengthMismatch")
+        {
+            RecordExpiredSkips(fixture, now.AddSeconds(-16), now.AddSeconds(-10));
+            // This remains fresh after output resumes. It cannot authorize a switch
+            // that depended on a stalled production session at selection time.
+            fixture.State.RecordTransportFailure(fixture.Session.SessionId, fixture.Generation,
+                "segment-98", now.AddSeconds(-2), now);
+        }
         using var extractor = new DisposableHuyaExtractor();
         using var cancellation = new CancellationTokenSource();
         InstallCompletedProbe(scope, fixture.Session, fixture.Generation, fixture.Candidates,
-            SuccessfulAlternativeResults(fixture.Candidates), extractor, cancellation);
+            SuccessfulAlternativeResults(fixture.Candidates, currentResult), extractor, cancellation);
         using var startupLock = new SemaphoreSlim(0, 1);
         PrivateDictionary<SemaphoreSlim>(scope.Service, "_startupLocks")[scope.Channel.Id] = startupLock;
         Task? processing = null;
@@ -244,14 +309,16 @@ public sealed class HuyaRecoveryIntegrationTests
 
             // The stale output justified probing, but it recovers while the per-channel
             // operation gate is held. Final commit must re-read it, not trust selection.
-            Directory.CreateDirectory(scope.ChannelDirectory);
-            await File.WriteAllTextAsync(Path.Combine(scope.ChannelDirectory, "stream.m3u8"),
-                "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:3,\na.ts\n", testCancellation);
+            // Even a new sequence that still exceeds the stall threshold proves the
+            // output advanced since the probe began. The commit must be cancelled.
+            WriteManifest(scope, 100, currentResult == "Healthy" ? DateTime.UtcNow.AddSeconds(-35) : DateTime.UtcNow);
             startupLock.Release();
             released = true;
             await processing.WaitAsync(TestTimeout, testCancellation);
 
             Assert.Equal(fixture.Candidates[0].Key, fixture.State.SelectedLineKey);
+            if (currentResult != "LengthMismatch")
+                Assert.False(fixture.State.IsLineIsolated(fixture.Candidates[0].Key, DateTime.UtcNow));
             Assert.Null(scope.Budget.LastActionAtUtc);
             Assert.Equal(0, BudgetActionCount(scope.Budget));
             Assert.Same(fixture.Session, GetSessions(scope.Service)[scope.Channel.Id]);
@@ -269,6 +336,400 @@ public sealed class HuyaRecoveryIntegrationTests
 #pragma warning restore xUnit1051
             }
         }
+    }
+
+    [Theory]
+    [InlineData(-8, null, 35)]   // One skip and a stalled output.
+    [InlineData(-150, -140, 35)] // Expired evidence and a stalled output.
+    [InlineData(-16, -10, 1)]    // Sustained loss followed by fresh output.
+    public async Task UnverifiableCurrentRoute_DoesNotSwitchWithoutSustainedLossAndStall(
+        int firstSkipOffset, int? secondSkipOffset, int manifestAge)
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        await using var scope = new RecoveryTestScope();
+        var fixture = InstallFreshSwitchFixture(scope);
+        DateTime now = DateTime.UtcNow;
+        RecordExpiredSkips(fixture, now.AddSeconds(firstSkipOffset));
+        if (secondSkipOffset.HasValue) RecordExpiredSkips(fixture, now.AddSeconds(secondSkipOffset.Value));
+        WriteManifest(scope, 100, now.AddSeconds(-manifestAge));
+        using var extractor = new DisposableHuyaExtractor();
+        using var cancellation = new CancellationTokenSource();
+        InstallCompletedProbe(scope, fixture.Session, fixture.Generation, fixture.Candidates,
+            SuccessfulAlternativeResults(fixture.Candidates, "UnsafePlaylistUri"), extractor, cancellation);
+
+        await ProcessProbesAsync(scope, token).WaitAsync(TestTimeout, token);
+
+        Assert.Equal(fixture.Candidates[0].Key, fixture.State.SelectedLineKey);
+        Assert.NotEqual("huya-line-switch", Globals.Metrics.GetValueOrDefault(scope.Channel.Id)?.LastRestartReason);
+    }
+
+    [Fact]
+    public async Task ProductionStallBeginsDuringOrdinaryProbe_UsesItsVerifiedAlternative()
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        await using var scope = new RecoveryTestScope();
+        var fixture = InstallFreshSwitchFixture(scope);
+        DateTime now = DateTime.UtcNow;
+        WriteManifest(scope, 100, now.AddSeconds(-23));
+        // A normal batch started 20 seconds ago on two identified transfer failures.
+        // Output was then only 3 seconds old and FFmpeg had not reported expired input.
+        fixture.State.RecordTransportFailure(fixture.Session.SessionId, fixture.Generation,
+            "segment-98", now.AddSeconds(-25), now.AddSeconds(-25));
+        fixture.State.RecordTransportFailure(fixture.Session.SessionId, fixture.Generation,
+            "segment-99", now.AddSeconds(-22), now.AddSeconds(-22));
+        using var extractor = new DisposableHuyaExtractor();
+        using var cancellation = new CancellationTokenSource();
+        InstallCompletedProbe(scope, fixture.Session, fixture.Generation, fixture.Candidates,
+            SuccessfulAlternativeResults(fixture.Candidates, "UnsafePlaylistUri"), extractor, cancellation,
+            probeSeconds: 20);
+        RecordExpiredSkips(fixture, now.AddSeconds(-15), now.AddSeconds(-9));
+
+        await ProcessProbesAsync(scope, token).WaitAsync(TestTimeout, token);
+
+        Assert.Equal(fixture.Candidates[1].Key, fixture.State.SelectedLineKey);
+        Assert.Equal(1, BudgetActionCount(scope.Budget));
+        Assert.Equal("huya-line-switch", Globals.Metrics[scope.Channel.Id].LastRestartReason);
+    }
+
+    [Fact]
+    public async Task ProductionStallDuringHealthyCurrentOnlyProbe_PromotesOneBatchToVerifyBackup()
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        using var handler = new AdvancingPlaylistHandler();
+        using var client = new HttpClient(handler);
+        using var extractor = new DisposableHuyaExtractor();
+        await using var scope = new RecoveryTestScope(client);
+        scope.Channel.Platform = "huya";
+        // No status means even an unexpected recovery commit cannot launch FFmpeg
+        // or resolve a live channel. We still assert that no such commit happened.
+        lock (Globals.StatusLock) Globals.ChannelStatuses.Remove(scope.Status);
+        var fixture = InstallFreshSwitchFixture(scope);
+        var candidates = new JsonArray();
+        foreach (var line in fixture.Candidates)
+            candidates.Add(new JsonObject { ["sCdnType"] = line.CdnType, ["sHlsUrl"] = line.BaseUrl,
+                ["sStreamName"] = line.StreamName });
+        Assert.True(extractor.InstallCandidates(candidates, "OD"));
+        Globals.Extractors[scope.Channel.Id] = extractor;
+
+        DateTime now = DateTime.UtcNow;
+        WriteManifest(scope, 100, now.AddSeconds(-23));
+        using var cancellation = new CancellationTokenSource();
+        InstallCompletedProbe(scope, fixture.Session, fixture.Generation, fixture.Candidates,
+            [SuccessfulAlternativeResults(fixture.Candidates, "Healthy")[0]], extractor, cancellation,
+            probeSeconds: 20);
+        RecordExpiredSkips(fixture, now.AddSeconds(-15), now.AddSeconds(-9));
+        await ProcessProbesAsync(scope, token).WaitAsync(TestTimeout, token);
+
+        object jobs = PrivateField("_huyaProbeJobs").GetValue(scope.Service)!;
+        Assert.Equal(1, (int)jobs.GetType().GetProperty("Count")!.GetValue(jobs)!);
+        object followUp = jobs.GetType().GetProperty("Item")!.GetValue(jobs, [scope.Channel.Id])!;
+        var batch = (Task)followUp.GetType().GetProperty("Task")!.GetValue(followUp)!;
+        await batch.WaitAsync(TestTimeout, token);
+
+        object result = batch.GetType().GetProperty("Result")!.GetValue(batch)!;
+        var routes = (IReadOnlyList<HuyaLineProbeResult>)result.GetType().GetProperty("Results")!.GetValue(result)!;
+        Assert.Contains(routes, route => route.LineKey == fixture.Candidates[1].Key &&
+            route.Success && route.SampleCount == 2);
+        Assert.Equal(2, handler.AlSegments);
+        WriteManifest(scope, 101, DateTime.UtcNow);
+        await ProcessProbesAsync(scope, token).WaitAsync(TestTimeout, token);
+        Assert.Equal(0, (int)jobs.GetType().GetProperty("Count")!.GetValue(jobs)!);
+        Assert.Null(scope.Budget.LastActionAtUtc);
+        Assert.Same(fixture.Session, GetSessions(scope.Service)[scope.Channel.Id]);
+    }
+
+    private sealed class AdvancingPlaylistHandler : HttpMessageHandler
+    {
+        private int _sequence;
+        internal int AlSegments { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Uri uri = request.RequestUri!;
+            Assert.Contains(uri.Host, new[] { "al.huya.com", "tx.huya.com" });
+            HttpContent body;
+            if (uri.AbsolutePath.EndsWith(".m3u8", StringComparison.Ordinal))
+            {
+                int seq = ++_sequence;
+                body = new StringContent($"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{seq}\n#EXTINF:3,\ns{seq}.ts\n");
+            }
+            else
+            {
+                if (uri.Host == "al.huya.com") AlSegments++;
+                byte[] data = new byte[188 * 3];
+                for (int offset = 0; offset < data.Length; offset += 188)
+                {
+                    data[offset] = 0x47;
+                    data[offset + 3] = 0x10;
+                }
+                body = new ByteArrayContent(data);
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = body });
+        }
+    }
+
+    [Theory]
+    [InlineData("verified")]
+    [InlineData("unavailable")]
+    [InlineData("credentials-changed")]
+    [InlineData("expired")]
+    [InlineData("cancelled")]
+    [InlineData("viewer-idle")]
+    [InlineData("ordinary-exit")]
+    public async Task ExitedSession_UsesFreshBackupProofBeforeSpendingOneRecovery(string scenario)
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        using var gate = new BackupProbeGate(new AdvancingPlaylistHandler(), scenario == "unavailable");
+        using var client = new HttpClient(gate);
+        using var extractor = new DisposableHuyaExtractor();
+        await using var scope = new RecoveryTestScope(client);
+        // Suppress the post-commit start. The real recovery budget, session removal,
+        // selected line and restart metrics still reflect each manager decision.
+        lock (Globals.StatusLock) Globals.ChannelStatuses.Remove(scope.Status);
+        var (session, state, generation, lines) = InstallRunningHuyaSession(scope, extractor);
+        if (scenario is "viewer-idle" or "verified") scope.EnableOnDemandWithActiveViewer();
+        var current = lines[0];
+        var backup = lines[1];
+        await ExitTestProcessAsync(session.Process, scenario != "ordinary-exit", token);
+        Task RecoverAsync() => (Task)PrivateMethod("RecoverExitedChannelAsync")
+            .Invoke(scope.Service, [scope.Channel, session, token])!;
+
+        // An ordinary pre-exit batch, even a successful one, cannot stand in
+        // for the backup measurement belonging to this terminal failure.
+        using var oldProbe = new CancellationTokenSource();
+        if (scenario == "verified")
+        {
+            var candidates = extractor.Candidates.ToArray();
+            InstallCompletedProbe(scope, session, generation, candidates, SuccessfulAlternativeResults(candidates),
+                extractor, oldProbe);
+        }
+        await RecoverAsync().WaitAsync(TestTimeout, token);
+        if (scenario != "ordinary-exit")
+        {
+            await gate.Entered.Task.WaitAsync(TestTimeout, token);
+            object jobs = PrivateField("_huyaProbeJobs").GetValue(scope.Service)!;
+            var item = jobs.GetType().GetProperty("Item")!;
+            object job = item.GetValue(jobs, [scope.Channel.Id])!;
+            await RecoverAsync().WaitAsync(TestTimeout, token);
+            Assert.Same(job, item.GetValue(jobs, [scope.Channel.Id]));
+            Assert.Same(session, GetSessions(scope.Service)[scope.Channel.Id]);
+            Assert.Null(scope.Budget.LastActionAtUtc);
+
+            if (scenario == "verified")
+            {
+                lock (Globals.StatusLock) Globals.ChannelStatuses.Add(scope.Status);
+                try
+                {
+                    // A real OnDemand request races the pending manager decision.
+                    // Cancel the viewer only, leaving the service-owned probe alive.
+                    using var viewer = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    viewer.CancelAfter(TimeSpan.FromMilliseconds(250));
+                    Assert.False(await scope.Service.EnsureChannelStreamingAsync(scope.Channel.Id, viewer.Token)
+                        .WaitAsync(TestTimeout, token));
+                    Assert.Same(session, GetSessions(scope.Service)[scope.Channel.Id]);
+                    Assert.Same(job, item.GetValue(jobs, [scope.Channel.Id]));
+                    Assert.Null(scope.Budget.LastActionAtUtc);
+                }
+                finally { lock (Globals.StatusLock) Globals.ChannelStatuses.Remove(scope.Status); }
+            }
+            if (scenario == "expired")
+                job.GetType().GetProperty("StartedAtUtc")!.SetValue(job, DateTime.UtcNow.AddMinutes(-2));
+            if (scenario == "credentials-changed")
+                lock (Globals.ConfigLock) scope.Channel.Cookies = "test=replaced";
+            if (scenario == "cancelled")
+                ((CancellationTokenSource)job.GetType().GetProperty("Cancellation")!.GetValue(job)!).Cancel();
+            if (scenario == "viewer-idle")
+                Globals.LastClientAccessTime[scope.Channel.Id] = DateTime.UtcNow.AddSeconds(-Globals.Config.IdleTimeoutSeconds - 1);
+            gate.Release.TrySetResult();
+            var batch = (Task)job.GetType().GetProperty("Task")!.GetValue(job)!;
+            await batch.WaitAsync(TestTimeout, token);
+            await ProcessProbesAsync(scope, token).WaitAsync(TestTimeout, token);
+            if (scenario is "cancelled" or "expired")
+            {
+                Assert.Null(scope.Budget.LastActionAtUtc);
+                int requestsBefore = gate.Hosts.Count;
+                await RecoverAsync().WaitAsync(TestTimeout, token);
+                Assert.Equal(requestsBefore, gate.Hosts.Count);
+            }
+        }
+
+        Assert.Equal(scenario == "verified" ? backup.Key : current.Key, state.SelectedLineKey);
+        Assert.All(gate.Hosts, host => Assert.Equal("al.huya.com", host));
+        if (scenario == "ordinary-exit") Assert.Empty(gate.Hosts);
+        if (scenario is "verified" or "unavailable" or "viewer-idle") Assert.Equal(2, gate.SegmentRequests);
+        if (scenario is not ("credentials-changed" or "viewer-idle"))
+        {
+            // A stale repeat of the same manager callback must be harmless.
+            await RecoverAsync().WaitAsync(TestTimeout, token);
+            Assert.Equal(1, BudgetActionCount(scope.Budget));
+            Assert.Equal(1, Globals.Metrics[scope.Channel.Id].RestartCount);
+            Assert.Equal(scenario == "verified" ? "huya-line-switch" : "ffmpeg-exited",
+                Globals.Metrics[scope.Channel.Id].LastRestartReason);
+            Assert.False(GetSessions(scope.Service).ContainsKey(scope.Channel.Id));
+        }
+        else
+        {
+            Assert.Null(scope.Budget.LastActionAtUtc);
+            Assert.Equal(0, Globals.Metrics.GetValueOrDefault(scope.Channel.Id)?.RestartCount ?? 0);
+            Assert.False(state.IsLineIsolated(current.Key, DateTime.UtcNow));
+            Assert.NotEqual("huya-line-switch", Globals.Metrics.GetValueOrDefault(scope.Channel.Id)?.LastRestartReason);
+        }
+    }
+
+    [Fact]
+    public async Task ConcurrentOnDemandViewers_PreserveRunningStalledSessionWhileBackupIsProbed()
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        using var gate = new BackupProbeGate(new AdvancingPlaylistHandler(), unavailable: false);
+        using var client = new HttpClient(gate);
+        using var extractor = new DisposableHuyaExtractor();
+        await using var scope = new RecoveryTestScope(client);
+        var fixture = InstallRunningHuyaSession(scope, extractor);
+        scope.EnableOnDemandWithActiveViewer();
+        DateTime now = DateTime.UtcNow;
+        WriteManifest(scope, 100, now.AddSeconds(-45));
+        RecordExpiredSkips(fixture, now.AddSeconds(-22), now.AddSeconds(-15));
+        Assert.True((bool)PrivateMethod("TryScheduleHuyaProbe").Invoke(scope.Service,
+            [scope.Channel, fixture.Session, false, false, null, false])!);
+        await gate.Entered.Task.WaitAsync(TestTimeout, token);
+        object jobs = PrivateField("_huyaProbeJobs").GetValue(scope.Service)!;
+        var item = jobs.GetType().GetProperty("Item")!;
+        object pending = item.GetValue(jobs, [scope.Channel.Id])!;
+        var batch = (Task)pending.GetType().GetProperty("Task")!.GetValue(pending)!;
+
+        // Queue both viewers for the same channel before either can enter the startup path.
+        var startup = PrivateDictionary<SemaphoreSlim>(scope.Service, "_startupLocks")
+            .GetOrAdd(scope.Channel.Id, _ => new SemaphoreSlim(1, 1));
+        await startup.WaitAsync(token);
+        Task<bool> first, second;
+        try
+        {
+            first = scope.Service.EnsureChannelStreamingAsync(scope.Channel.Id, token);
+            second = scope.Service.EnsureChannelStreamingAsync(scope.Channel.Id, token);
+            Assert.False(first.IsCompleted);
+            Assert.False(second.IsCompleted);
+        }
+        finally { startup.Release(); }
+        Assert.All(await Task.WhenAll(first, second).WaitAsync(TestTimeout, token), Assert.False);
+        Assert.False(fixture.Session.Process.HasExited);
+        Assert.Same(fixture.Session, GetSessions(scope.Service)[scope.Channel.Id]);
+        Assert.Same(pending, item.GetValue(jobs, [scope.Channel.Id]));
+        Assert.False(batch.IsCompleted);
+        Assert.Null(scope.Budget.LastActionAtUtc);
+
+        // The output recovers while the original backup request completes normally.
+        WriteManifest(scope, 101, DateTime.UtcNow);
+        gate.Release.TrySetResult();
+        await batch.WaitAsync(TestTimeout, token);
+        await ProcessProbesAsync(scope, token).WaitAsync(TestTimeout, token);
+        Assert.Equal(2, gate.SegmentRequests);
+        Assert.Same(fixture.Session, GetSessions(scope.Service)[scope.Channel.Id]);
+        Assert.Null(scope.Budget.LastActionAtUtc);
+        Assert.Equal(0, Globals.Metrics.GetValueOrDefault(scope.Channel.Id)?.RestartCount ?? 0);
+    }
+
+    private sealed class BackupProbeGate(HttpMessageHandler inner, bool unavailable) : DelegatingHandler(inner)
+    {
+        internal readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly ConcurrentQueue<string> Hosts = new();
+        private int _segmentRequests;
+        internal int SegmentRequests => Volatile.Read(ref _segmentRequests);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Hosts.Enqueue(request.RequestUri!.Host);
+            if (request.RequestUri.Host != "al.huya.com") return await base.SendAsync(request, token);
+            Entered.TrySetResult();
+            await Release.Task.WaitAsync(token);
+            // The failing backup still serves a valid playlist and one complete TS.
+            if (request.RequestUri.AbsolutePath.EndsWith(".ts", StringComparison.Ordinal) &&
+                Interlocked.Increment(ref _segmentRequests) == 2 && unavailable)
+                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            return await base.SendAsync(request, token);
+        }
+    }
+
+    private static SwitchFixture InstallRunningHuyaSession(RecoveryTestScope scope, HuyaExtractor extractor)
+    {
+        scope.Channel.Platform = "huya";
+        Assert.True(extractor.InstallCandidates(new JsonArray
+        {
+            new JsonObject { ["sCdnType"] = "TX", ["sHlsUrl"] = "https://tx.huya.com/live", ["sStreamName"] = "test" },
+            new JsonObject { ["sCdnType"] = "AL", ["sHlsUrl"] = "https://al.huya.com/live", ["sStreamName"] = "test" }
+        }, "OD"));
+        Globals.Extractors[scope.Channel.Id] = extractor;
+        var state = new HuyaChannelLineState(StreamManagerService.SourceFingerprint(scope.Channel));
+        PrivateDictionary<HuyaChannelLineState>(scope.Service, "_huyaLineStates")[scope.Channel.Id] = state;
+        const string sessionId = "huya-test-session";
+        DateTime created = DateTime.UtcNow.AddMinutes(-5);
+        long generation = state.BindSession(sessionId, extractor.Candidates[0].Key, created);
+        Directory.CreateDirectory(scope.ChannelDirectory);
+        var start = new ProcessStartInfo(OperatingSystem.IsWindows() ? "cmd.exe" : "/bin/sh")
+        {
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardError = true, RedirectStandardOutput = true
+        };
+        if (OperatingSystem.IsWindows()) start.ArgumentList.Add("/d");
+        var process = Process.Start(start)!;
+        var session = new StreamingSession(scope.Channel.Id, process, Path.Combine(scope.ChannelDirectory, "exit.log"),
+            _ => { }, sessionId, generation);
+        typeof(StreamingSession).GetField("<CreatedAtUtc>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(session, created);
+        GetSessions(scope.Service)[scope.Channel.Id] = session;
+        return new(session, state, generation, extractor.Candidates.ToArray());
+    }
+
+    private static async Task ExitTestProcessAsync(Process process, bool timedOut, CancellationToken token)
+    {
+        if (timedOut)
+        {
+            // Replay FFmpeg's stderr over a real pipe, including the exit/EOF race.
+            await process.StandardInput.WriteLineAsync("echo [http @ abc] Error reading HTTP response: Error number -138 occurred 1>&2");
+            await process.StandardInput.WriteLineAsync("echo [hls @ abc] Failed to reload playlist 0 1>&2");
+            await process.StandardInput.WriteLineAsync("echo [hls @ abc] skipping 7 segments ahead, expired from playlists 1>&2");
+            await process.StandardInput.WriteLineAsync("echo [in#0/hls @ abc] Error during demuxing: Error number -138 occurred 1>&2");
+        }
+        await process.StandardInput.WriteLineAsync(timedOut ? "exit 1" : "exit 0");
+        process.StandardInput.Close();
+        await process.WaitForExitAsync(token).WaitAsync(TestTimeout, token);
+    }
+
+    [Fact]
+    public async Task OutputAdvancesDuringProbe_DoesNotUseTheOldStallToSelectBackup()
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        await using var scope = new RecoveryTestScope();
+        var fixture = InstallFreshSwitchFixture(scope);
+        DateTime now = DateTime.UtcNow;
+        RecordExpiredSkips(fixture, now.AddSeconds(-30), now.AddSeconds(-23));
+        WriteManifest(scope, 99, now.AddSeconds(-32));
+        using var extractor = new DisposableHuyaExtractor();
+        using var cancellation = new CancellationTokenSource();
+        InstallCompletedProbe(scope, fixture.Session, fixture.Generation, fixture.Candidates,
+            SuccessfulAlternativeResults(fixture.Candidates, "UnsafePlaylistUri"), extractor, cancellation,
+            probeSeconds: 20);
+        WriteManifest(scope, 100, now.AddSeconds(-12));
+
+        await ProcessProbesAsync(scope, token).WaitAsync(TestTimeout, token);
+
+        Assert.Equal(fixture.Candidates[0].Key, fixture.State.SelectedLineKey);
+        Assert.Null(scope.Budget.LastActionAtUtc);
+        Assert.Same(fixture.Session, GetSessions(scope.Service)[scope.Channel.Id]);
+    }
+
+    private static void WriteManifest(RecoveryTestScope scope, long sequence, DateTime writtenAt)
+    {
+        Directory.CreateDirectory(scope.ChannelDirectory);
+        string path = Path.Combine(scope.ChannelDirectory, "stream.m3u8");
+        File.WriteAllText(path, $"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{sequence}\n#EXTINF:3,\na.ts\n");
+        File.SetLastWriteTimeUtc(path, writtenAt);
+    }
+
+    private static void RecordExpiredSkips(SwitchFixture fixture, params DateTime[] timestamps)
+    {
+        foreach (DateTime at in timestamps)
+            fixture.State.RecordExpiredSegmentSkip(fixture.Session.SessionId, fixture.Generation, at, at);
     }
 
     private sealed record SwitchFixture(StreamingSession Session, HuyaChannelLineState State,
@@ -290,25 +751,36 @@ public sealed class HuyaRecoveryIntegrationTests
         return new(session, state, generation, candidates);
     }
 
-    private static HuyaLineProbeResult[] SuccessfulAlternativeResults(HuyaLineCandidate[] candidates) =>
+    private static HuyaLineProbeResult[] SuccessfulAlternativeResults(HuyaLineCandidate[] candidates,
+        string currentResult = "LengthMismatch") =>
     [
-        new(candidates[0].Key, false, "LengthMismatch", 1, 1, 188 * 3, TimeSpan.FromMilliseconds(10)),
+        new(candidates[0].Key, currentResult == "Healthy", currentResult,
+            currentResult == "Healthy" ? 0.15 : double.PositiveInfinity, currentResult == "Healthy" ? 2 : 0,
+            576, TimeSpan.FromMilliseconds(10)),
         new(candidates[1].Key, true, "Healthy", 0.2, 2, 188 * 6, TimeSpan.FromMilliseconds(20))
     ];
 
     private static void InstallCompletedProbe(RecoveryTestScope scope, StreamingSession session,
         long generation, HuyaLineCandidate[] candidates, HuyaLineProbeResult[] results,
-        HuyaExtractor extractor, CancellationTokenSource cancellation)
+        HuyaExtractor extractor, CancellationTokenSource cancellation, int probeSeconds = 1)
     {
         DateTime completed = DateTime.UtcNow;
+        DateTime started = completed.AddSeconds(-probeSeconds);
         object batch = NestedConstructor("HuyaProbeBatch").Invoke([results, false, completed]);
         object task = typeof(Task).GetMethods(BindingFlags.Public | BindingFlags.Static)
             .Single(method => method.Name == nameof(Task.FromResult) && method.IsGenericMethodDefinition)
             .MakeGenericMethod(batch.GetType()).Invoke(null, [batch])!;
         object job = NestedConstructor("HuyaProbeJob").Invoke([
-            Guid.NewGuid(), completed.AddSeconds(-1), StreamManagerService.SourceFingerprint(scope.Channel),
+            Guid.NewGuid(), started, StreamManagerService.SourceFingerprint(scope.Channel),
             session.SessionId, generation, candidates[0].Key, extractor, candidates, cancellation, task
         ]);
+        var state = PrivateDictionary<HuyaChannelLineState>(scope.Service, "_huyaLineStates")[scope.Channel.Id];
+        state.MarkProbeStarted(started);
+        var outputAtStart = HlsOutputProgress.Read(Path.Combine(scope.ChannelDirectory, "stream.m3u8"));
+        const BindingFlags properties = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+        job.GetType().GetProperty("OutputAtStart", properties)!.SetValue(job, outputAtStart);
+        job.GetType().GetProperty("StartedForStalledLoss", properties)!
+            .SetValue(job, state.HasStalledLossOutput(session.SessionId, generation, started, outputAtStart));
         object jobs = PrivateField("_huyaProbeJobs").GetValue(scope.Service)!;
         jobs.GetType().GetProperty("Item")!.SetValue(jobs, job, [scope.Channel.Id]);
     }
@@ -365,6 +837,8 @@ public sealed class HuyaRecoveryIntegrationTests
     private sealed class DisposableHuyaExtractor : HuyaExtractor, IDisposable
     {
         internal DisposableHuyaExtractor() : base(null) { }
+        public override Task<string?> GetStreamUrlAsync(string url, string quality) =>
+            throw new InvalidOperationException("The test extractor only serves preinstalled candidates.");
         public void Dispose() => _httpClient.Dispose();
     }
 
@@ -382,6 +856,7 @@ public sealed class HuyaRecoveryIntegrationTests
             return _result.Task;
         }
         internal void Complete() => _result.TrySetResult(_source);
+        internal void ReportOffline() => _result.TrySetException(new Exception("Not Live"));
         public void Dispose() => _httpClient.Dispose();
     }
 
@@ -389,8 +864,9 @@ public sealed class HuyaRecoveryIntegrationTests
     {
         private readonly StreamManagerService? _previousStreamManager = Globals.StreamManager;
         private readonly List<StreamingSession> _sentinels = [];
+        private string? _previousStreamingMode;
         private Task? _start;
-        internal RecoveryTestScope()
+        internal RecoveryTestScope(HttpClient? probeClient = null)
         {
             string id = "huya-recovery-test-" + Guid.NewGuid().ToString("N");
             Channel = new ChannelConfig
@@ -400,7 +876,7 @@ public sealed class HuyaRecoveryIntegrationTests
             };
             Status = new ChannelStatus { Id = id, Name = id, State = ChannelState.Ready };
             Extractor = new DelayedExtractor(id);
-            Service = new StreamManagerService();
+            Service = probeClient is null ? new StreamManagerService() : new StreamManagerService(probeClient);
             Budget = new AutomaticRecoveryBudget();
             PrivateDictionary<AutomaticRecoveryBudget>(Service, "_automaticRecoveryBudgets")[id] = Budget;
             Globals.Extractors[id] = Extractor;
@@ -413,6 +889,15 @@ public sealed class HuyaRecoveryIntegrationTests
         internal DelayedExtractor Extractor { get; }
         internal AutomaticRecoveryBudget Budget { get; }
         internal string ChannelDirectory => Path.Combine(Globals.HLS_FULL_PATH, Channel.Id);
+        internal void EnableOnDemandWithActiveViewer()
+        {
+            lock (Globals.ConfigLock)
+            {
+                _previousStreamingMode = Globals.Config.StreamingMode;
+                Globals.Config.StreamingMode = "OnDemand";
+            }
+            Globals.LastClientAccessTime[Channel.Id] = DateTime.UtcNow;
+        }
         internal StreamingSession InstallSentinelSession(string id, DateTime createdAtUtc)
         {
             var session = SentinelSession(id, createdAtUtc);
@@ -464,7 +949,11 @@ public sealed class HuyaRecoveryIntegrationTests
                         Globals.M3u8Cache.TryRemove(Channel.Id, out _);
                         Globals.LastClientAccessTime.TryRemove(Channel.Id, out _);
                         if (Globals.HuyaRefreshLocks.TryRemove(Channel.Id, out var refreshLock)) refreshLock.Dispose();
-                        lock (Globals.ConfigLock) Globals.Config.Channels.RemoveAll(item => item.Id == Channel.Id);
+                        lock (Globals.ConfigLock)
+                        {
+                            if (_previousStreamingMode != null) Globals.Config.StreamingMode = _previousStreamingMode;
+                            Globals.Config.Channels.RemoveAll(item => item.Id == Channel.Id);
+                        }
                         lock (Globals.StatusLock) Globals.ChannelStatuses.RemoveAll(item => item.Id == Channel.Id);
                         Globals.StreamManager = _previousStreamManager;
                         if (Directory.Exists(ChannelDirectory)) Directory.Delete(ChannelDirectory, recursive: true);
