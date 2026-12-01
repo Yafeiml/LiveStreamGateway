@@ -45,7 +45,7 @@ internal static class PlaybackSegmentValidation
         return (Opening.Rejected, PlaybackVideoCodec.Unknown);
     }
 
-    internal static (int Pid, byte Type, bool KnownVideo) ReadProgramStream(FileStream file)
+    internal static (int Pid, byte Type, bool KnownVideo) ReadProgramStream(Stream file)
     {
         var pat = new PsiSection();
         var pmt = new PsiSection();
@@ -77,7 +77,7 @@ internal static class PlaybackSegmentValidation
         return (-1, 0, false);
     }
 
-    private static Opening ReadOpening(FileStream file, (int Pid, byte Type, bool KnownVideo) stream)
+    private static Opening ReadOpening(Stream file, (int Pid, byte Type, bool KnownVideo) stream)
     {
         int previousCounter = -1;
         var headers = new VideoHeaders { StreamType = stream.Type };

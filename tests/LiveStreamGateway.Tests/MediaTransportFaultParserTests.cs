@@ -50,6 +50,26 @@ public class MediaTransportFaultParserTests
     }
 
     [Fact]
+    public void WithRetry_OnlyAbandonedSequencesCountAsDistinctLoss()
+    {
+        var parser = new MediaTransportFaultParser(retrySegments: true);
+        var state = State();
+        Assert.Null(parser.Parse("HTTP error 404 Not Found"));
+        Assert.Null(parser.Parse(Failed(9822))); // delivered by the retry
+        Assert.Null(parser.Parse(Failed(9823)));
+        Assert.Null(parser.Parse(Failed(9823)));
+        const string abandoned = "[in#0/hls] Segment 9823 of playlist 0 failed too many times, skipping";
+        Record(parser, state, abandoned, 101);
+        Record(parser, state, abandoned, 102);
+        Record(parser, state, DemuxFailure, 103);
+        Assert.Equal(1, state.RecentDistinctFailureCount(At(103)));
+        Assert.False(state.CanProbe("session", state.Generation, At(103), false));
+        Record(parser, state, "[hls] Segment 9824 of playlist 0 failed too many times, skipping", 104);
+        Assert.Equal(2, state.RecentDistinctFailureCount(At(104)));
+        Assert.True(state.CanProbe("session", state.Generation, At(104), false));
+    }
+
+    [Fact]
     public void UnidentifiedRepeatedTransportErrors_AreOneContinuousBurst()
     {
         var parser = new MediaTransportFaultParser();

@@ -4,18 +4,41 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>LiveStreamGateway - 全平台直播流聚合中继网关</title>
-    <link rel="icon" type="image/x-icon" href="favicon.ico?v=1.8.0">
-    <link rel="apple-touch-icon" href="app-icon.png?v=1.8.0">
-    <link rel="stylesheet" href="css/style.css?v=1.8.0">
+    <link rel="icon" type="image/x-icon" href="favicon.ico?v=2.0.0">
+    <link rel="apple-touch-icon" href="app-icon.png?v=2.0.0">
+    <link rel="stylesheet" href="css/style.css?v=2.0.0">
     <!-- Hls.js for live preview player -->
     <script src="https://cdn.jsdelivr.net/npm/hls.js@1.7.4/dist/hls.min.js"></script>
 </head>
 <body>
+    <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+        <symbol id="platform-icon-huya" viewBox="0 0 24 24">
+            <path d="M5 9 3.6 5.9a2 2 0 0 1 2.8-2.5L9 5a11 11 0 0 1 6 0l2.6-1.6a2 2 0 0 1 2.8 2.5L19 9a8 8 0 1 1-14 0Z"/>
+            <path d="m9 5 1.2 3M15 5l-1.2 3M5 11l3 1M19 11l-3 1m-5.5 3 1.5 1.5 1.5-1.5Z"/>
+        </symbol>
+        <symbol id="platform-icon-douyu" viewBox="0 0 24 24">
+            <path d="M7 10C10 5 17 4.5 21.5 12 17 19.5 10 19 7 14l-4.5 3V7Z"/>
+            <path d="m10 7 2-3 3 2.2M15 7a9 9 0 0 0 0 10"/>
+            <circle cx="18" cy="11" r="1" fill="currentColor" stroke="none"/>
+        </symbol>
+        <symbol id="platform-icon-bilibili" viewBox="0 0 24 24">
+            <path d="m6.5 3 4 4m7-4-4 4"/>
+            <rect x="2" y="7" width="20" height="14" rx="4"/>
+            <path d="M7.5 12v2.5m9-2.5v2.5m-6.5 1 2 1 2-1"/>
+        </symbol>
+        <symbol id="platform-icon-youtube" viewBox="0 0 24 24">
+            <path fill="currentColor" stroke="none" fill-rule="evenodd" d="M12 4c2.6 0 7 .1 8.4.6a3 3 0 0 1 2 2C23 8 23 10 23 12s0 4-.6 5.4a3 3 0 0 1-2 2c-1.4.5-5.8.6-8.4.6s-7-.1-8.4-.6a3 3 0 0 1-2-2C1 16 1 14 1 12s0-4 .6-5.4a3 3 0 0 1 2-2C5 4.1 9.4 4 12 4Zm-2.5 4.5v7l6-3.5Z"/>
+        </symbol>
+        <symbol id="platform-icon-unknown" viewBox="0 0 24 24">
+            <rect x="2" y="4" width="20" height="14" rx="3"/>
+            <path d="M8 21h8m-4-3v3"/>
+        </symbol>
+    </svg>
     <!-- 管理端登录门禁：静态壳可公开加载，但所有数据与操作均由后端会话鉴权。 -->
     <div class="auth-gate" id="auth-gate">
         <div class="auth-card">
             <div class="auth-brand-icon" aria-hidden="true">
-                <img src="app-icon.png?v=1.8.0" alt="" width="64" height="64">
+                <img src="app-icon.png?v=2.0.0" alt="" width="64" height="64">
             </div>
             <h1>LiveStreamGateway</h1>
             <p class="auth-subtitle" id="auth-subtitle">正在检查管理状态...</p>
@@ -81,12 +104,12 @@
         <header class="app-header">
             <div class="header-brand">
                 <div class="brand-logo">
-                    <img src="app-icon.png?v=1.8.0" alt="" width="44" height="44">
+                    <img src="app-icon.png?v=2.0.0" alt="" width="44" height="44">
                 </div>
                 <div class="brand-text">
                     <h1>
                         <a href="https://github.com/Yafeiml/LiveStreamGateway" target="_blank" rel="noopener noreferrer" class="brand-title-link" title="前往 GitHub 项目主页">LiveStreamGateway</a>
-                        <span class="version-tag" id="app-version">v1.8.0</span>
+                        <span class="version-tag" id="app-version">v2.0.0</span>
                     </h1>
                     <span class="sub-title">多平台直播中继与 IPTV 转换服务</span>
                 </div>
@@ -174,7 +197,7 @@
                     </svg>
                 </div>
                 <div class="stat-data">
-                    <div class="stat-value" id="stat-cookie-count">虎牙 · 斗鱼 · B站</div>
+                    <div class="stat-value" id="stat-cookie-count">—</div>
                     <div class="stat-label">平台 Cookie 配置状态</div>
                 </div>
             </div>
@@ -240,11 +263,17 @@
                             ✨ 自动识别
                         </button>
                     </div>
-                    <input type="text" id="channel-url" placeholder="粘贴虎牙、斗鱼或B站直播链接，自动识别并清理参数" required oninput="onUrlInput()" onblur="onUrlBlur()">
+                    <input type="text" id="channel-url" placeholder="粘贴虎牙、斗鱼、B站或 YouTube 直播链接" required oninput="onUrlInput()" onblur="onUrlBlur()">
                     <div id="detected-platform-badge" class="detected-platform-tag" style="display: none;"></div>
                 </div>
 
                 <input type="hidden" id="channel-platform" value="huya">
+                <div id="youtube-title-filter-group" hidden>
+                    <div class="form-group">
+                        <label for="youtube-title-filter">标题筛选 <span class="tip">（可选）</span></label>
+                        <input type="text" id="youtube-title-filter" placeholder="例如 [A] 或 [B]，留空追播任意直播" oninput="onYouTubeFilterInput()">
+                    </div>
+                </div>
 
                 <!-- 2. 频道名称 & 频道唯一 ID -->
                 <div class="form-row">
@@ -262,12 +291,13 @@
                 <div class="form-row">
                     <div class="form-group">
                         <label for="channel-quality">画质等级</label>
-                        <select id="channel-quality">
+                        <select id="channel-quality" aria-describedby="channel-quality-hint">
                             <option value="OD">OD (原画/最高码率)</option>
                             <option value="BD">BD (蓝光 4K/1080P)</option>
                             <option value="HD">HD (超清)</option>
                             <option value="SD">SD (高清)</option>
                         </select>
+                        <small id="channel-quality-hint" class="field-hint" role="status" hidden></small>
                     </div>
                     <div class="form-group">
                         <label>Cookie 授权状态</label>
@@ -295,7 +325,7 @@
         </div>
     </div>
 
-    <!-- Modal: Platform Cookie Management (固定三大平台) -->
+    <!-- Modal: Platform Cookie Management -->
     <div class="modal-backdrop" id="modal-cookies">
         <div class="modal-card modal-large">
             <div class="modal-header">
@@ -303,7 +333,7 @@
                 <button class="modal-close" onclick="closeModal('modal-cookies')">&times;</button>
             </div>
             <div class="modal-body">
-                <p class="section-desc">系统固定支持虎牙、斗鱼、B站三大平台。后台每 30 分钟会自动检测一次有效性；配置对应平台的 Cookie 即可自动解锁 2K/4K/原画最高码率流。</p>
+                <p class="section-desc">平台 Cookie 按频道自动匹配。YouTube 默认匿名播放，也可以粘贴 Cookie 使用自己的账号播放。</p>
                 
                 <div class="platform-cookie-grid">
                     <!-- 1. 虎牙直播 -->
@@ -380,6 +410,28 @@
                             <div class="editor-actions">
                                 <button type="button" class="btn btn-xs btn-secondary" onclick="togglePlatformCookieEdit('bilibili', false)">取消</button>
                                 <button type="button" class="btn btn-xs btn-primary" onclick="savePlatformCookie('bilibili')">💾 保存并检测</button>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="platform-cookie-card" id="card-cookie-youtube">
+                        <div class="cookie-card-summary">
+                            <div class="platform-brand">
+                                <span class="platform-badge-tag youtube">▶ YouTube</span>
+                                <div class="cookie-badge-status" id="youtube-cookie-tag"><span class="status-dot"></span><span class="status-text">匿名播放</span></div>
+                            </div>
+                            <div class="cookie-actions-group">
+                                <button type="button" class="btn btn-xs btn-primary" onclick="togglePlatformCookieEdit('youtube')" id="btn-edit-youtube">✏️ 编辑</button>
+                                <button type="button" class="btn-text-danger" onclick="clearPlatformCookie('youtube')" id="btn-clear-youtube" hidden>清空</button>
+                            </div>
+                        </div>
+                        <div class="cookie-card-editor" id="editor-cookie-youtube" style="display: none;">
+                            <label class="editor-label" for="cookie-youtube">粘贴 youtube.com 请求头中的 Cookie 值，也可以连同 Cookie: 前缀一起粘贴。</label>
+                            <textarea id="cookie-youtube" rows="4" spellcheck="false" autocomplete="off" autocapitalize="none" placeholder="name=value; name2=value2"></textarea>
+                            <div class="editor-actions">
+                                <input type="file" accept=".txt,text/plain" id="youtube-cookie-file" hidden>
+                                <button type="button" class="btn btn-xs btn-secondary" id="btn-import-youtube" title="导入仅含 youtube.com 的 Netscape cookies.txt">导入 cookies.txt</button>
+                                <button type="button" class="btn btn-xs btn-secondary" onclick="togglePlatformCookieEdit('youtube', false)">取消</button>
+                                <button type="button" class="btn btn-xs btn-primary" onclick="savePlatformCookie('youtube')">💾 保存</button>
                             </div>
                         </div>
                     </div>
@@ -532,6 +584,6 @@
     <!-- Toast Notification -->
     <div id="toast-container" class="toast-container"></div>
 
-    <script src="js/app.js?v=1.8.0"></script>
+    <script src="js/app.js?v=2.0.0"></script>
 </body>
 </html>

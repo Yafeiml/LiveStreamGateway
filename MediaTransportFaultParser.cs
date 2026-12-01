@@ -1,18 +1,23 @@
 using System.Text.RegularExpressions;
 
 /// <summary>只分类真正的取片失败，不将一个报错的多条伴随日志当成多片故障。</summary>
-internal sealed class MediaTransportFaultParser
+internal sealed class MediaTransportFaultParser(bool retrySegments = false)
 {
     private static readonly Regex FailedSegment = new(
         @"Failed to open segment\s+(?<sequence>\d+)\s+of playlist\s+(?<playlist>\d+)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex SkippedSegment = new(
+        @"\bSegment\s+(?<sequence>\d+)\s+of playlist\s+(?<playlist>\d+)\s+failed too many times, skipping\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     internal MediaTransportFailure? Parse(string line)
     {
-        Match segment = FailedSegment.Match(line);
+        // A retry-capable demuxer also reports failed opens for fragments it subsequently delivers.
+        Match segment = (retrySegments ? SkippedSegment : FailedSegment).Match(line);
         if (segment.Success)
             return new("segment-open-failed",
-                $"playlist={segment.Groups["playlist"].Value};sequence={segment.Groups["sequence"].Value}");
+                $"playlist={segment.Groups["playlist"].Value};sequence={segment.Groups["sequence"].Value}",
+                FinalSegmentLoss: retrySegments);
 
         string? category = line.Contains("Stream ends prematurely", StringComparison.OrdinalIgnoreCase)
             ? "premature-eof"
@@ -32,4 +37,4 @@ internal sealed class MediaTransportFaultParser
     }
 }
 
-internal sealed record MediaTransportFailure(string Category, string? SegmentIdentity);
+internal sealed record MediaTransportFailure(string Category, string? SegmentIdentity, bool FinalSegmentLoss = false);

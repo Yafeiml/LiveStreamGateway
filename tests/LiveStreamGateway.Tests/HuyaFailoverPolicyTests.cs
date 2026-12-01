@@ -113,6 +113,36 @@ public class HuyaFailoverPolicyTests
     }
 
     [Fact]
+    public void DistinctFailedOpensWithAnUnchangedTailRemainEvidenceAcrossRecoveryCooldown()
+    {
+        var state = State();
+        HlsOutputProgress Tail(long sequence, int written) => new(sequence, At(written));
+        bool Stalled(int now, long seq, int written) =>
+            state.HasStalledLossOutput(state.SessionId, state.Generation, At(now), Tail(seq, written));
+        Assert.False(Stalled(98, 50, 98));
+        Failure(state, "segment-51", 100);
+        Failure(state, "segment-51", 101);
+        Failure(state, null, 102);
+        Assert.False(Stalled(113, 50, 111));
+        Failure(state, "segment-52", 115);
+        Assert.True(Stalled(115, 50, 114));
+        Assert.True(Stalled(220, 50, 219)); // Still the same media across the 90s recovery cooldown.
+        Assert.False(Stalled(222, 51, 222));
+        Assert.False(Stalled(250, 51, 248)); // A later unrelated stall needs new failures.
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public void UnidentifiedReadErrorCannotConfirmASecondFailedFragment(string? secondIdentity)
+    {
+        var state = State();
+        Failure(state, "segment-51", 100);
+        Failure(state, secondIdentity, 115);
+        Assert.False(state.HasStalledLossOutput(state.SessionId, state.Generation, At(119), new(50, At(98))));
+    }
+
+    [Fact]
     public void ContinuousUnknownFragmentWarnings_FormOneBurstAcrossTimeBoundaries()
     {
         var state = State();

@@ -2,18 +2,149 @@ using System.Buffers;
 
 namespace LiveStreamGateway;
 
+internal readonly record struct SegmentClockBounds(
+    long FirstVideoDts,
+    long LastVideoEnd,
+    long? FirstAudioPts,
+    long? LastAudioEnd);
+
 /// <summary>Moves the program, audio and video clocks by the same number of 90 kHz ticks.</summary>
 internal static class TimedTransportStream
 {
     private const int PacketSize = 188;
     private const int BlockSize = PacketSize * 256;
-    private const long ClockMask = (1L << 33) - 1;
+    private const long ClockWrap = 1L << 33;
+    private const long ClockMask = ClockWrap - 1;
+    private const long DefaultVideoFrameTicks = 1500; // 60 fps
+    private const long DefaultAudioFrameTicks = 2090; // 44.1 kHz AAC
+
+    internal static long ClockDiff(long a, long b) =>
+        ((a - b + ClockWrap / 2) & ClockMask) - ClockWrap / 2;
 
     internal static bool TryReadVideoClock(string path, out long ticks) =>
         TryReadClocks(path, false, out ticks, out _);
 
     internal static bool TryReadClocks(string path, out long ticks, out long? audioPts) =>
         TryReadClocks(path, true, out ticks, out audioPts);
+
+    internal static bool TryReadClockBounds(string path, out SegmentClockBounds bounds)
+    {
+        bounds = default;
+        try
+        {
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (file.Length == 0 || file.Length % PacketSize != 0) return false;
+            var video = PlaybackSegmentValidation.ReadProgramStream(file);
+            if (!video.KnownVideo) return false;
+            long start = file.Position;
+            long remaining = file.Length - start;
+            if (remaining <= 0) return false;
+
+            const int WindowBytes = PacketSize * 2048; // ~384 KB
+            long? firstVideo = null, lastVideo = null, prevVideo = null;
+            long? firstAudio = null, lastAudio = null, prevAudio = null;
+            long videoStep = DefaultVideoFrameTicks, audioStep = DefaultAudioFrameTicks;
+
+            if (remaining <= WindowBytes * 2L)
+            {
+                int size = (int)remaining;
+                byte[] buffer = ArrayPool<byte>.Shared.Rent(size);
+                try
+                {
+                    file.Position = start;
+                    file.ReadExactly(buffer.AsSpan(0, size));
+                    ScanClockRange(buffer.AsSpan(0, size), video.Pid,
+                        ref firstVideo, ref prevVideo, ref lastVideo, ref videoStep,
+                        ref firstAudio, ref prevAudio, ref lastAudio, ref audioStep);
+                }
+                finally { ArrayPool<byte>.Shared.Return(buffer); }
+            }
+            else
+            {
+                byte[] buffer = ArrayPool<byte>.Shared.Rent(WindowBytes);
+                try
+                {
+                    file.Position = start;
+                    file.ReadExactly(buffer.AsSpan(0, WindowBytes));
+                    ScanClockRange(buffer.AsSpan(0, WindowBytes), video.Pid,
+                        ref firstVideo, ref prevVideo, ref lastVideo, ref videoStep,
+                        ref firstAudio, ref prevAudio, ref lastAudio, ref audioStep);
+
+                    long tailStart = file.Length - WindowBytes;
+                    if (tailStart < start) tailStart = start;
+                    int tailSize = (int)(file.Length - tailStart);
+                    file.Position = tailStart;
+                    file.ReadExactly(buffer.AsSpan(0, tailSize));
+                    long? tailFirstVideo = null, tailPrevVideo = null, tailLastVideo = null;
+                    long? tailFirstAudio = null, tailPrevAudio = null, tailLastAudio = null;
+                    long tailVideoStep = videoStep, tailAudioStep = audioStep;
+                    ScanClockRange(buffer.AsSpan(0, tailSize), video.Pid,
+                        ref tailFirstVideo, ref tailPrevVideo, ref tailLastVideo, ref tailVideoStep,
+                        ref tailFirstAudio, ref tailPrevAudio, ref tailLastAudio, ref tailAudioStep);
+                    if (tailLastVideo.HasValue) { lastVideo = tailLastVideo; videoStep = tailVideoStep; }
+                    if (tailLastAudio.HasValue) { lastAudio = tailLastAudio; audioStep = tailAudioStep; }
+                    firstVideo ??= tailFirstVideo;
+                    firstAudio ??= tailFirstAudio;
+                }
+                finally { ArrayPool<byte>.Shared.Return(buffer); }
+            }
+
+            if (!firstVideo.HasValue) return false;
+            long vEnd = ((lastVideo ?? firstVideo.Value) + videoStep) & ClockMask;
+            // 末尾音频 PES 可能仅含 1 帧 AAC，不能把前一个多帧 PES 的大步长加到末尾，否则会虚高音频结束时间。
+            long? aEnd = lastAudio.HasValue ? (lastAudio.Value + DefaultAudioFrameTicks) & ClockMask : null;
+            bounds = new SegmentClockBounds(firstVideo.Value, vEnd, firstAudio, aEnd);
+            return true;
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return false;
+    }
+
+    private static void ScanClockRange(
+        Span<byte> data,
+        int videoPid,
+        ref long? firstVideo, ref long? prevVideo, ref long? lastVideo, ref long videoStep,
+        ref long? firstAudio, ref long? prevAudio, ref long? lastAudio, ref long audioStep)
+    {
+        Span<byte> split = stackalloc byte[19];
+        Span<int> locations = stackalloc int[19];
+        for (int i = 0; i < data.Length; i += PacketSize)
+        {
+            var packet = data.Slice(i, PacketSize);
+            if (packet[0] != 0x47) return;
+            int pid = Pid(packet);
+            if ((packet[1] & 0x40) == 0) continue;
+            int offset = PayloadOffset(packet);
+            if (offset < 0) continue;
+            Span<byte> header = LocatePesHeader(data, i, offset, split, locations, out _);
+            if (header.IsEmpty) continue;
+            if (pid == videoPid)
+            {
+                long clock = ReadPts(header[(header.Length == 19 ? 14 : 9)..]);
+                firstVideo ??= clock;
+                if (prevVideo.HasValue)
+                {
+                    long step = ClockDiff(clock, prevVideo.Value);
+                    if (step is >= 900 and <= 9000) videoStep = step;
+                }
+                prevVideo = clock;
+                lastVideo = clock;
+            }
+            else if (header[3] is >= 0xC0 and <= 0xDF)
+            {
+                long clock = ReadPts(header[9..]);
+                firstAudio ??= clock;
+                if (prevAudio.HasValue)
+                {
+                    long step = ClockDiff(clock, prevAudio.Value);
+                    if (step is >= 900 and <= 45000) audioStep = step;
+                }
+                prevAudio = clock;
+                lastAudio = clock;
+            }
+        }
+    }
 
     private static bool TryReadClocks(string path, bool wantAudio, out long ticks, out long? audioPts)
     {

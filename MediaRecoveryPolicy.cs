@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 
 /// <summary>区分传输抖动与需要重建解码时间线的故障，避免把同一次跳段的多路报告当作损坏。</summary>
@@ -170,8 +172,53 @@ internal sealed record HlsOutputProgress(long LastSequence, DateTime WrittenAtUt
 
 internal static class FfmpegInputOptions
 {
-    internal static IReadOnlyList<string> ForPlatform(string? platform) =>
-        string.Equals(platform, "huya", StringComparison.OrdinalIgnoreCase)
-            ? ["-http_persistent", "0"]
-            : [];
+    internal static IReadOnlyList<string> ForPlatform(string? platform, bool retrySegments, bool isFlvInput = false)
+    {
+        bool huya = string.Equals(platform, "huya", StringComparison.OrdinalIgnoreCase);
+        // A reconnected Huya FLV stream can replay the preceding GOPs on an older clock.
+        if (huya && isFlvInput) return ["-rw_timeout", "15000000"];
+        string[] options = ["-reconnect", "1", "-reconnect_streamed", "1",
+            "-reconnect_delay_max", "10", "-reconnect_on_network_error", "1", "-rw_timeout", "15000000"];
+        return huya && retrySegments ? [.. options, "-seg_max_retry", "1"] : options;
+    }
+
+    internal static bool SupportsHlsSegmentRetry(string? ffmpegPath)
+    {
+        if (string.IsNullOrEmpty(ffmpegPath)) return false;
+        var info = new ProcessStartInfo(ffmpegPath)
+        {
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true,
+            ArgumentList = { "-nostdin", "-hide_banner", "-h", "demuxer=hls" }
+        };
+        try
+        {
+            using var process = Process.Start(info);
+            if (process == null) return false;
+            var output = process.StandardOutput.ReadToEndAsync();
+            var error = process.StandardError.ReadToEndAsync();
+            if (!Task.WhenAll(output, error, process.WaitForExitAsync()).Wait(TimeSpan.FromSeconds(2)))
+            {
+                if (!process.HasExited) process.Kill(entireProcessTree: true);
+                return false;
+            }
+            return process.ExitCode == 0 && (ListsSegmentRetry(output.Result) || ListsSegmentRetry(error.Result));
+        }
+        catch (Exception ex) when (ex is IOException or Win32Exception or InvalidOperationException or AggregateException)
+        {
+            return false;
+        }
+    }
+
+    internal static bool ListsSegmentRetry(string help)
+    {
+        const string option = "-seg_max_retry";
+        foreach (var line in help.AsSpan().EnumerateLines())
+        {
+            var text = line.TrimStart();
+            if (text.StartsWith(option, StringComparison.Ordinal) &&
+                text.Length > option.Length && char.IsWhiteSpace(text[option.Length])) return true;
+        }
+        return false;
+    }
 }

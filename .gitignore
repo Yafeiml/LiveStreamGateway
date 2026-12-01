@@ -15,9 +15,14 @@ ffmpeg.exe
 ffmpeg
 ffprobe.exe
 ffprobe
+yt-dlp.exe
+yt-dlp
+deno.exe
+deno
 
 ## Configuration with Sensitive Cookies / Tokens
 config.json
+cookies.txt
 !config.example.json
 
 ## Temporary / OS Files

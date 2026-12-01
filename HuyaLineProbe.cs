@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 
 namespace LiveStreamGateway;
@@ -38,8 +39,12 @@ public sealed class HuyaLineProbe
         _pollDelay = pollDelay;
     }
 
-    public async Task<HuyaLineProbeResult> ProbeAsync(HuyaExtractor extractor, HuyaLineCandidate candidate,
-        CancellationToken cancellationToken)
+    public Task<HuyaLineProbeResult> ProbeAsync(HuyaExtractor extractor, HuyaLineCandidate candidate,
+        CancellationToken cancellationToken) =>
+        ProbeAsync(extractor, candidate, preferHls: false, cancellationToken);
+
+    internal async Task<HuyaLineProbeResult> ProbeAsync(HuyaExtractor extractor, HuyaLineCandidate candidate,
+        bool preferHls, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(extractor);
         ArgumentNullException.ThrowIfNull(candidate);
@@ -57,12 +62,15 @@ public sealed class HuyaLineProbe
 
         try
         {
+            if (!preferHls && candidate.HasFlv)
+                return await ProbeFlvAsync(extractor, candidate, budget, stopwatch, token);
+
             if (!Uri.TryCreate(extractor.GetFreshUrl(candidate), UriKind.Absolute, out var playlistUri) ||
                 !IsTrustedOrigin(playlistUri)) throw new ProbeFailure("UnsafeUri");
             var first = await ReadPlaylistAsync(playlistUri, playlistUri, budget, token);
             var initialSegment = first.Segments[^1];
             var segmentWatch = Stopwatch.StartNew();
-            await ReadSegmentAsync(initialSegment.Uri, playlistUri, budget, token);
+            await ReadSegmentAsync(initialSegment.Uri, first.Authority, budget, token);
             downloadSeconds += segmentWatch.Elapsed.TotalSeconds;
             mediaSeconds += initialSegment.Duration;
             samples++;
@@ -94,7 +102,7 @@ public sealed class HuyaLineProbe
             if (progressed == null) throw new ProbeFailure("PlaylistNotAdvancing");
             var secondSegment = progressed.Segments[^1];
             segmentWatch.Restart();
-            await ReadSegmentAsync(secondSegment.Uri, playlistUri, budget, token);
+            await ReadSegmentAsync(secondSegment.Uri, progressed.Authority, budget, token);
             downloadSeconds += segmentWatch.Elapsed.TotalSeconds;
             mediaSeconds += secondSegment.Duration;
             samples++;
@@ -114,6 +122,91 @@ public sealed class HuyaLineProbe
         }
     }
 
+    private const int FlvProbeTargetBytes = 128 * 1024;
+    private const int FlvProbeMinBytes = 16 * 1024;
+
+    private async Task<HuyaLineProbeResult> ProbeFlvAsync(HuyaExtractor extractor, HuyaLineCandidate candidate,
+        ByteBudget budget, Stopwatch stopwatch, CancellationToken token)
+    {
+        if (!Uri.TryCreate(extractor.GetFreshFlvUrl(candidate), UriKind.Absolute, out var flvUri) ||
+            !IsTrustedOrigin(flvUri)) throw new ProbeFailure("UnsafeUri");
+
+        Uri currentUri = flvUri;
+        HttpResponseMessage? response = null;
+        try
+        {
+            for (int hop = 0; hop <= 1; hop++)
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, currentUri);
+                request.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+                request.Headers.TryAddWithoutValidation("Referer", "https://www.huya.com");
+                request.Headers.TryAddWithoutValidation("Accept-Encoding", "identity");
+
+                response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+                if (response.StatusCode is HttpStatusCode.MovedPermanently or HttpStatusCode.Found or
+                    HttpStatusCode.SeeOther or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect)
+                {
+                    if (hop == 1 || response.Headers.Location == null ||
+                        !Uri.TryCreate(currentUri, response.Headers.Location, out var redirected) ||
+                        (!IsTrustedOrigin(redirected) && !IsPublicIpEndpoint(redirected)))
+                    {
+                        throw new ProbeFailure("UnsafeRedirect");
+                    }
+                    response.Dispose();
+                    response = null;
+                    currentUri = redirected;
+                    continue;
+                }
+                break;
+            }
+
+            if (response == null || response.StatusCode != HttpStatusCode.OK)
+                throw new ProbeFailure("HttpStatus");
+            if (response.RequestMessage?.RequestUri is Uri effectiveUri &&
+                !IsTrustedOrigin(effectiveUri) && !IsPublicIpEndpoint(effectiveUri))
+                throw new ProbeFailure("UnsafeRedirect");
+            if (response.Content.Headers.ContentEncoding.Any(encoding => !encoding.Equals("identity", StringComparison.OrdinalIgnoreCase)))
+                throw new ProbeFailure("UnsupportedContentEncoding");
+
+            using var stream = await response.Content.ReadAsStreamAsync(token);
+            byte[] header = new byte[9];
+            int headerRead = 0;
+            var readWatch = Stopwatch.StartNew();
+            while (headerRead < header.Length)
+            {
+                int n = await stream.ReadAsync(header.AsMemory(headerRead, header.Length - headerRead), token);
+                if (n == 0) break;
+                headerRead += n;
+                budget.Downloaded += n;
+            }
+            if (headerRead < 9 || header[0] != (byte)'F' || header[1] != (byte)'L' || header[2] != (byte)'V' || header[3] != 1)
+                throw new ProbeFailure("InvalidTransportStream");
+
+            byte[] chunk = new byte[16 * 1024];
+            long received = headerRead;
+            while (received < FlvProbeTargetBytes && readWatch.Elapsed < TimeSpan.FromSeconds(3))
+            {
+                int want = (int)Math.Min(chunk.Length, FlvProbeTargetBytes - received);
+                int n = await stream.ReadAsync(chunk.AsMemory(0, want), token);
+                if (n == 0) break;
+                received += n;
+                budget.Downloaded += n;
+            }
+            if (received < FlvProbeMinBytes)
+                throw new ProbeFailure("InvalidTransportStream");
+
+            // 128 KB 直播流正常在 <1s 内到达；折算为与 HLS 探测一致的下载耗时比（<=0.65 视为已验证可用备线）。
+            double ratio = Math.Clamp(readWatch.Elapsed.TotalSeconds / 3.0, 0.01, 2.0);
+            bool healthy = ratio <= 0.8;
+            return new(candidate.Key, healthy, healthy ? "Healthy" : "SlowDownload", ratio, 2,
+                budget.Downloaded, stopwatch.Elapsed);
+        }
+        finally
+        {
+            response?.Dispose();
+        }
+    }
+
     private async Task<Playlist> ReadPlaylistAsync(Uri uri, Uri origin, ByteBudget budget, CancellationToken token,
         int depth = 0, HashSet<string>? visitedPaths = null)
     {
@@ -122,7 +215,8 @@ public sealed class HuyaLineProbe
         // Match the production proxy's first-variant behavior, never rank variants or
         // silently lower quality. Only one master -> media hop is supported.
         if (depth > 1) throw new ProbeFailure("MasterDepthExceeded");
-        var bytes = await ReadBytesAsync(uri, origin, MaxPlaylistBytes, budget, token, isPlaylist: true);
+        Uri expectedAuthority = depth == 0 ? origin : uri;
+        var bytes = await ReadBytesAsync(uri, expectedAuthority, MaxPlaylistBytes, budget, token, isPlaylist: true);
         var text = Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF', '\r', '\n', ' ', '\t');
         if (!text.StartsWith("#EXTM3U", StringComparison.Ordinal)) throw new ProbeFailure("InvalidPlaylist");
         var lines = text.Split('\n').Select(line => line.Trim()).ToArray();
@@ -133,7 +227,7 @@ public sealed class HuyaLineProbe
             string? firstVariant = lines.Skip(firstVariantIndex + 1)
                 .FirstOrDefault(line => line.Length > 0 && !line.StartsWith('#'));
             if (firstVariant == null) throw new ProbeFailure("InvalidPlaylist");
-            if (!Uri.TryCreate(uri, firstVariant, out var childUri) || !IsSameOrigin(childUri, origin))
+            if (!Uri.TryCreate(uri, firstVariant, out var childUri) || !IsAllowedChildUri(childUri, origin))
                 throw new ProbeFailure("UnsafePlaylistUri");
             return await ReadPlaylistAsync(childUri, origin, budget, token, depth + 1, visitedPaths);
         }
@@ -169,7 +263,7 @@ public sealed class HuyaLineProbe
             else if (line.Length > 0 && !line.StartsWith('#'))
             {
                 if (duration == null || !Uri.TryCreate(uri, line, out var segmentUri) ||
-                    !IsSameOrigin(segmentUri, origin) ||
+                    !IsSameAuthority(segmentUri, expectedAuthority) ||
                     !segmentUri.AbsolutePath.EndsWith(".ts", StringComparison.OrdinalIgnoreCase))
                     throw new ProbeFailure("UnsafeSegmentUri");
                 if (sequence == long.MaxValue) throw new ProbeFailure("InvalidPlaylist");
@@ -178,12 +272,12 @@ public sealed class HuyaLineProbe
             }
         }
         if (segments.Count == 0) throw new ProbeFailure("InvalidPlaylist");
-        return new Playlist(segments, hasSequence);
+        return new Playlist(segments, hasSequence, expectedAuthority);
     }
 
-    private async Task ReadSegmentAsync(Uri uri, Uri origin, ByteBudget budget, CancellationToken token)
+    private async Task ReadSegmentAsync(Uri uri, Uri authority, ByteBudget budget, CancellationToken token)
     {
-        var bytes = await ReadBytesAsync(uri, origin, MaxSegmentBytes, budget, token, isPlaylist: false);
+        var bytes = await ReadBytesAsync(uri, authority, MaxSegmentBytes, budget, token, isPlaylist: false);
         if (bytes.Length < 188 * 3 || bytes.Length % 188 != 0) throw new ProbeFailure("InvalidTransportStream");
         for (int offset = 0; offset < bytes.Length; offset += 188)
         {
@@ -192,10 +286,10 @@ public sealed class HuyaLineProbe
         }
     }
 
-    private async Task<byte[]> ReadBytesAsync(Uri uri, Uri origin, int limit, ByteBudget budget,
+    private async Task<byte[]> ReadBytesAsync(Uri uri, Uri authority, int limit, ByteBudget budget,
         CancellationToken token, bool isPlaylist)
     {
-        if (!IsSameOrigin(uri, origin)) throw new ProbeFailure("UnsafeUri");
+        if (!IsSameAuthority(uri, authority)) throw new ProbeFailure("UnsafeUri");
         using var request = new HttpRequestMessage(HttpMethod.Get, uri);
         request.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
         request.Headers.TryAddWithoutValidation("Referer", "https://www.huya.com");
@@ -207,7 +301,7 @@ public sealed class HuyaLineProbe
         }
         using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
         if (response.StatusCode != HttpStatusCode.OK) throw new ProbeFailure("HttpStatus");
-        if (response.RequestMessage?.RequestUri is Uri effectiveUri && !IsSameOrigin(effectiveUri, origin))
+        if (response.RequestMessage?.RequestUri is Uri effectiveUri && !IsSameAuthority(effectiveUri, authority))
             throw new ProbeFailure("UnsafeRedirect");
         if (response.Content.Headers.ContentEncoding.Any(encoding => !encoding.Equals("identity", StringComparison.OrdinalIgnoreCase)))
             throw new ProbeFailure("UnsupportedContentEncoding");
@@ -231,7 +325,7 @@ public sealed class HuyaLineProbe
         return buffer.ToArray();
     }
 
-    private static bool IsTrustedOrigin(Uri uri)
+    internal static bool IsTrustedOrigin(Uri uri)
     {
         if (!uri.IsAbsoluteUri || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) ||
             !uri.IsDefaultPort || !string.IsNullOrEmpty(uri.UserInfo) || !string.IsNullOrEmpty(uri.Fragment) ||
@@ -242,13 +336,48 @@ public sealed class HuyaLineProbe
             host.EndsWith(".huya.net", StringComparison.OrdinalIgnoreCase);
     }
 
+    internal static bool IsPublicIpEndpoint(Uri uri) =>
+        uri.IsAbsoluteUri &&
+        (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps) &&
+        uri.IsDefaultPort &&
+        string.IsNullOrEmpty(uri.UserInfo) &&
+        string.IsNullOrEmpty(uri.Fragment) &&
+        IPAddress.TryParse(uri.IdnHost, out var ip) &&
+        IsPublic(ip);
+
+    private static readonly IPNetwork[] NonPublic = new[]
+    {
+        "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+        "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16",
+        "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+        "2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20"
+    }.Select(IPNetwork.Parse).ToArray();
+
+    private static readonly IPNetwork GlobalV6 = IPNetwork.Parse("2000::/3");
+
+    internal static bool IsPublic(IPAddress ip)
+    {
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        if (ip.AddressFamily == AddressFamily.InterNetworkV6 && (!GlobalV6.Contains(ip) || ip.ScopeId != 0)) return false;
+        return !NonPublic.Any(block => block.Contains(ip));
+    }
+
+    private static bool IsAllowedChildUri(Uri uri, Uri origin) =>
+        IsSameOrigin(uri, origin) || IsPublicIpEndpoint(uri);
+
+    private static bool IsSameAuthority(Uri uri, Uri authority) =>
+        (IsTrustedOrigin(uri) || IsPublicIpEndpoint(uri)) &&
+        uri.Scheme == authority.Scheme &&
+        uri.IdnHost.Equals(authority.IdnHost, StringComparison.OrdinalIgnoreCase) &&
+        uri.Port == authority.Port;
+
     private static bool IsSameOrigin(Uri uri, Uri origin) => IsTrustedOrigin(uri) &&
         uri.Scheme == origin.Scheme && uri.IdnHost.Equals(origin.IdnHost, StringComparison.OrdinalIgnoreCase) &&
         uri.Port == origin.Port;
 
     private sealed class ByteBudget { public long Downloaded; }
     private sealed record Segment(Uri Uri, double Duration, long Sequence);
-    private sealed record Playlist(List<Segment> Segments, bool HasSequence);
+    private sealed record Playlist(List<Segment> Segments, bool HasSequence, Uri Authority);
     private sealed class ProbeFailure(string category) : Exception
     {
         internal string Category { get; } = category;

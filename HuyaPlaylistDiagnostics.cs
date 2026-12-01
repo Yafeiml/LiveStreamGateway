@@ -23,6 +23,9 @@ internal sealed class HuyaPlaylistDiagnostics
     private const int SlowRefreshMs = 2000;
     private long _queueMs;
     private long? _cacheAgeMs;
+    private long? _missingVariantHeadersMs;
+    private bool _forwardConfirmed;
+    private int? _retainedSegments;
     internal bool WriteLog { get; private set; }
 
     internal void LockAcquired()
@@ -34,6 +37,25 @@ internal sealed class HuyaPlaylistDiagnostics
 
     internal void SetLine(string? cdn) =>
         _line = cdn is "TX" or "AL" or "HW" or "HS" ? cdn : "other";
+
+    internal bool TryRetryMissingVariant(DateTime? cachedAt, TimeSpan timeout)
+    {
+        if (_missingVariantHeadersMs.HasValue || _child?.HttpStatus != 404 ||
+            UsableCacheAge(DateTime.UtcNow - cachedAt) || RemainingRetryBudget(timeout) <= TimeSpan.Zero) return false;
+        _missingVariantHeadersMs = _child.HeadersMs;
+        _child = null;
+        _childTarget = "none";
+        _result = "ok";
+        return true;
+    }
+
+    private TimeSpan RemainingRetryBudget(TimeSpan timeout)
+    {
+        // FFmpeg gives up on this local HTTP response after its 15-second rw_timeout.
+        var limit = TimeSpan.FromSeconds(15);
+        if (timeout != Timeout.InfiniteTimeSpan && timeout < limit) limit = timeout;
+        return limit - Stopwatch.GetElapsedTime(_started);
+    }
 
     internal async Task<(string Content, Uri EffectiveUri)> FetchAsync(
         HttpClient client, Uri uri, Uri? masterUri, CancellationToken clientAborted)
@@ -59,10 +81,17 @@ internal sealed class HuyaPlaylistDiagnostics
         // ResponseHeadersRead ends HttpClient.Timeout at the headers. Carry the same
         // per-request deadline into the body so a stalled body releases the refresh gate.
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(clientAborted);
-        deadline.CancelAfter(client.Timeout);
+        if (_missingVariantHeadersMs.HasValue)
+        {
+            var remaining = RemainingRetryBudget(client.Timeout);
+            if (remaining <= TimeSpan.Zero) deadline.Cancel();
+            else deadline.CancelAfter(remaining);
+        }
+        else deadline.CancelAfter(client.Timeout);
         long started = Stopwatch.GetTimestamp();
         try
         {
+            deadline.Token.ThrowIfCancellationRequested();
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
             timing.HeadersMs = ElapsedMs(started);
             timing.HttpStatus = (int)response.StatusCode;
@@ -104,17 +133,33 @@ internal sealed class HuyaPlaylistDiagnostics
         else if (_result == "ok") _result = "local-error";
         var age = now - fetchedAt;
         _cacheAgeMs = age.HasValue ? (long)age.Value.TotalMilliseconds : null;
-        bool usable = age.HasValue && age.Value >= TimeSpan.Zero &&
-            age.Value.TotalSeconds <= Globals.HUYA_STALE_CACHE_MAX_SECONDS;
+        bool usable = UsableCacheAge(age);
         _delivery = usable ? "stale-cache" : "bad-gateway";
         WriteLog = true;
         return usable;
     }
 
+    private static bool UsableCacheAge(TimeSpan? age) =>
+        age.HasValue && age.Value >= TimeSpan.Zero && age.Value.TotalSeconds <= Globals.HUYA_STALE_CACHE_MAX_SECONDS;
+
     internal void Succeeded(DateTime previousLog, DateTime now)
     {
         _phase = "complete";
-        WriteLog = ElapsedMs(_started) >= SlowRefreshMs || now - previousLog >= TimeSpan.FromMinutes(1);
+        WriteLog = _missingVariantHeadersMs.HasValue || ElapsedMs(_started) >= SlowRefreshMs || now - previousLog >= TimeSpan.FromMinutes(1);
+    }
+
+    internal void Rebased(bool forwardConfirmed, int retainedSegments)
+    {
+        _result = "timeline-rebased";
+        _forwardConfirmed = forwardConfirmed;
+        _retainedSegments = retainedSegments;
+        WriteLog = true;
+    }
+
+    internal bool HoldWindow(DateTime fetchedAt, DateTime now)
+    {
+        _result = "timeline-held";
+        return UseCachedOnFailure(fetchedAt, now, invalidPlaylist: false);
     }
 
     internal void UsedFreshCache(TimeSpan age)
@@ -129,7 +174,10 @@ internal sealed class HuyaPlaylistDiagnostics
         $"line={_line} stage={_stage} phase={_phase} result={_result} delivery={_delivery} queueMs={_queueMs} " +
         $"totalMs={ElapsedMs(_started)} cacheAgeMs={_cacheAgeMs?.ToString() ?? "-"} " +
         $"{_master?.Format("master") ?? "masterHttp=-"} childTarget={_childTarget} " +
-        $"{_child?.Format("child") ?? "childHttp=-"}";
+        $"{_child?.Format("child") ?? "childHttp=-"}" +
+        (_missingVariantHeadersMs.HasValue ? $" retry=child-404 firstChildHeadersMs={_missingVariantHeadersMs}" : "") +
+        (_forwardConfirmed ? " forwardConfirmed=true" : "") +
+        (_retainedSegments.HasValue ? $" retainedSegments={_retainedSegments}" : "");
 
     private static long ElapsedMs(long started) => (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
 }

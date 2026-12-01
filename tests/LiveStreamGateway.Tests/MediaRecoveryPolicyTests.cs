@@ -296,16 +296,32 @@ public class MediaRecoveryPolicyTests
     }
 
     [Theory]
-    [InlineData("huya", true)]
-    [InlineData("HUYA", true)]
-    [InlineData("douyu", false)]
-    [InlineData("bilibili", false)]
-    public void PersistentConnectionOverride_IsLimitedToHuya(string platform, bool disabled)
+    [InlineData(true)]
+    [InlineData(false)]
+    public void HuyaFlvExitsOnDisconnectWithReadTimeout(bool retrySegments)
     {
-        var options = FfmpegInputOptions.ForPlatform(platform);
-        if (disabled) Assert.Equal(new[] { "-http_persistent", "0" }, options);
-        else Assert.Empty(options);
+        Assert.Equal(["-rw_timeout", "15000000"], FfmpegInputOptions.ForPlatform("HUYA", retrySegments, isFlvInput: true));
     }
+
+    [Theory]
+    [InlineData("huya", false, false)]
+    [InlineData("HUYA", true, true)]
+    [InlineData("douyu", true, false)]
+    [InlineData("bilibili", true, false)]
+    public void OtherInputsKeepReconnectAndOnlyHuyaHlsRetriesSegments(string platform, bool retry, bool expectSegmentRetry)
+    {
+        string[] expected = ["-reconnect", "1", "-reconnect_streamed", "1",
+            "-reconnect_delay_max", "10", "-reconnect_on_network_error", "1", "-rw_timeout", "15000000"];
+        Assert.Equal(expectSegmentRetry ? [.. expected, "-seg_max_retry", "1"] : expected,
+            FfmpegInputOptions.ForPlatform(platform, retry));
+    }
+
+    [Theory]
+    [InlineData("hls demuxer AVOptions:\n  -seg_max_retry    <int>  Maximum number of retries", true)]
+    [InlineData("hls demuxer AVOptions:\r\n  -seg_max_retry_other <int>\r\n  -http_persistent <boolean>", false)]
+    [InlineData("Unknown option -seg_max_retry", false)]
+    public void RetrySupport_RequiresAnExactHlsDemuxerOption(string help, bool expected) =>
+        Assert.Equal(expected, FfmpegInputOptions.ListsSegmentRetry(help));
 
     private static MediaFaultSignal Signal(MediaFaultKind kind, bool strong = false, string category = "test") =>
         new("channel", "session", 123, FaultTime, kind, category, "test evidence", strong);

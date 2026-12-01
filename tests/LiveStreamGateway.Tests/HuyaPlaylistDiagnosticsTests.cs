@@ -77,6 +77,86 @@ public class HuyaPlaylistDiagnosticsTests
         }
     }
 
+    [Theory]
+    [InlineData("rotated-child", 2, 2, 200)]
+    [InlineData("media-from-master", 2, 1, 200)]
+    [InlineData("persistent-404", 2, 2, 502)]
+    [InlineData("invalid-new-variant", 2, 1, 502)]
+    [InlineData("usable-cache", 1, 1, 200)]
+    [InlineData("master-404", 1, 0, 502)]
+    [InlineData("cancel-retry", 2, 2, 499)]
+    [InlineData("total-timeout", 2, 2, 502)]
+    public async Task MissingVariantRetryKeepsOneBudgetAndPreservesExistingFallback(
+        string scenario, int expectedMasters, int expectedChildren, int expectedStatus)
+    {
+        string id = "huya-missing-variant-" + Guid.NewGuid().ToString("N");
+        string directory = Path.Combine(Globals.HLS_FULL_PATH, id);
+        string log = Path.Combine(directory, "lifecycle.log");
+        var extractor = new HuyaExtractor(null);
+        Assert.True(extractor.InstallCandidates(new JsonArray(new JsonObject
+        {
+            ["sCdnType"] = "TX", ["sHlsUrl"] = "https://tx.huya.com/live",
+            ["sStreamName"] = "private-name", ["sHlsAntiCode"] = "fm=dGVzdF8w&ctype=test&fs=1"
+        }), "OD"));
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var context = new DefaultHttpContext { RequestAborted = cancel.Token };
+        context.Connection.RemoteIpAddress = IPAddress.Loopback;
+        int masters = 0, children = 0;
+        Uri first = new(Child, "/old.m3u8"), next = new(Child, "/new/live.m3u8");
+        const string media = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:78\n#EXTINF:2,\npart.ts";
+        using var http = Client(async (req, token) =>
+        {
+            var uri = req.RequestUri!;
+            if (uri != first && uri != next)
+            {
+                masters++;
+                if (scenario == "master-404") return new(HttpStatusCode.NotFound);
+                string variant = masters == 1 ? first.AbsoluteUri : next.AbsoluteUri;
+                if (masters == 2 && scenario == "invalid-new-variant") variant = "file:///invalid.m3u8";
+                return new(HttpStatusCode.OK) { Content = new StringContent(
+                    masters == 2 && scenario == "media-from-master" ? media : "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n" + variant) };
+            }
+            children++;
+            // Each leg fits the client timeout; the two legs together exceed it.
+            if (scenario == "total-timeout") await Task.Delay(900, token);
+            if (uri == first || scenario == "persistent-404") return new(HttpStatusCode.NotFound);
+            if (scenario == "cancel-retry") { await cancel.CancelAsync(); token.ThrowIfCancellationRequested(); }
+            return new(HttpStatusCode.OK) { Content = new StringContent(media) };
+        });
+        if (scenario == "total-timeout") http.Timeout = TimeSpan.FromMilliseconds(1500);
+        try
+        {
+            Directory.CreateDirectory(directory);
+            Globals.Extractors[id] = extractor;
+            // Exercise both absent and over-age caches. A three-second cache is still usable.
+            if (scenario is "rotated-child" or "usable-cache" or "persistent-404")
+                Globals.M3u8Cache[id] = new() { Content = "cached", FetchedAt = DateTime.UtcNow.AddSeconds(scenario == "usable-cache" ? -3 : -8) };
+            var result = await HuyaPlaylistEndpoint.HandleAsync(id, context, http);
+            Assert.Equal(expectedMasters, masters);
+            Assert.Equal(expectedChildren, children);
+            if (expectedStatus == 200)
+            {
+                var body = Assert.IsType<ContentHttpResult>(result).ResponseContent;
+                if (scenario == "usable-cache") Assert.Equal("cached", body);
+                else Assert.Contains(scenario == "rotated-child" ? new Uri(next, "part.ts").AbsoluteUri : "/live/part.ts", body);
+            }
+            else Assert.Equal(expectedStatus, Assert.IsAssignableFrom<IStatusCodeHttpResult>(result).StatusCode);
+            var history = Assert.Single(await File.ReadAllLinesAsync(log, TestContext.Current.CancellationToken));
+            Assert.Equal(expectedMasters == 2, history.Contains("retry=child-404"));
+            if (scenario == "total-timeout") Assert.Contains("result=timeout", history);
+            if (scenario == "cancel-retry") Assert.Contains("result=client-cancelled", history);
+            AssertSafe(history);
+        }
+        finally
+        {
+            Globals.M3u8Cache.TryRemove(id, out _);
+            Globals.Extractors.TryRemove(id, out _);
+            if (Globals.HuyaRefreshLocks.TryRemove(id, out var gate)) gate.Dispose();
+            File.Delete(log);
+            if (Directory.Exists(directory)) Directory.Delete(directory);
+        }
+    }
+
     [Fact]
     public async Task MasterAndIpVariantPreserveEffectiveUriAndLogOnlySafeFields()
     {

@@ -9,12 +9,12 @@
 
 ---
 
-## 🆕 v1.8.0 更新
+## 🆕 v2.0.0 更新
 
-- 📺 Jellyfin 和面板试播现在可以提前打开已启用的频道。主播未开播时，画面显示「频道暂未开播，开播后将自动播放」，文字上方的小灯缓慢呼吸。
-- ▶️ 检测到开播并收到两个连续、可解码的直播分片后，当前频道自动切入直播。观看期间如果主播下播，原频道会回到等待画面。
-- 🎞️ 支持等待画面与直播之间的 H.264 / H.265 切换，也能接入关键帧间隔较长的直播源。
-- 🐳 Windows x64 发布包与 Docker 双架构镜像同步更新，镜像标签为 `ghcr.io/yafeiml/livestreamgateway:1.8.0` 和 `latest`。
+- 📺 **虎牙长时间观看更稳定。** 网关优先通过单路 HTTP-FLV 拉流，连接断开后重建 FFmpeg 并衔接音视频时间戳，减少 Jellyfin 或电视播放器出现的跳帧、重复片段和音画错位。
+- ▶️ **YouTube 可按频道自动追播。** 添加单场链接可收看指定比赛，添加频道入口可在多日赛事间自动跟随开播。A/B 舞台可分别按标题筛选，开播前即可设好画质上限。频道卡片显示实际输出的分辨率和帧率。
+- 🕒 **YouTube 减少重复请求。** 同频道的多个舞台共享直播列表。未开播或已预约时每 2～3 分钟检查一次，遇到人机验证或 Cookie 失效时自动延长重试间隔。
+- 🐳 **发布包已配齐 YouTube 工具。** Windows x64 压缩包和 Docker 的 `linux/amd64`、`linux/arm64` 镜像均内置 FFmpeg、yt-dlp 和 Deno。Docker 可固定使用 `ghcr.io/yafeiml/livestreamgateway:2.0.0`，或使用 `latest` 跟随更新。
 
 完整更新内容见 [RELEASE_NOTES.md](RELEASE_NOTES.md)。升级不会自动轮换现有播放令牌。
 
@@ -26,7 +26,7 @@
 许多家庭的（我的）老旧显示设备（例如 **极米 H1 投影仪**、老款智能电视、旧 Android 电视盒子等），其硬件解码芯片和运存配置较低。而如今各大直播平台（虎牙、斗鱼、B站）的官方 TV 版客户端越发臃肿：
 - ❌ **客户端臃肿**：充斥着复杂的 UI、礼物动画、弹幕渲染、后台广告与高占用逻辑。
 - ❌ **老设备频繁卡死**：在老旧设备上直接运行官方客户端，极易引发**内存溢出、严重卡顿、发热掉帧，甚至直接闪退与系统卡死**。
-- ❌ **纯净流难以直接播放**：各大平台的直播流带有严苛的防盗链与短效签名机制（~110秒自动过期），直接把原始链接填进播放器会频繁出现 403 Forbidden 断流。
+- ❌ **直播源地址会过期**。部分平台使用带时效的签名，直接将临时地址填进播放器，重连时可能收到 HTTP 403。
 
 ### 🎯 架构解耦思想
 本项目采用 **“边缘中转 + 轻量渲染”** 的解耦架构：
@@ -39,13 +39,10 @@
 
 ## 🌟 核心技术亮点与解决的痛点
 
-### 1. 🛡️ 虎牙防盗链与短效签名过期 (403 Forbidden)
-- **痛点**：虎牙 CDN 直播流的 HLS/FLV 签名（`wsSecret` 与 `wsTime`）通常只有约 110 秒有效期。常规播放器直接播放时，在分片刷新或重连时因签名过期必报 `403 Forbidden`。
-- **解决方案**：
-  - 内置仅限容器回环访问的**动态透明反向代理端点** (`/huya-source/{channelId}/stream.m3u8`)。
-  - **扁平化 Master Playlist (Master Playlist Flattening)**：自动解析多码率主索引，直接提取并重签底层包含实际 TS 分片的 Media Playlist，杜绝播放器/FFmpeg 绕过代理。
-  - 动态重签机制按标准 URI 规则重新解析 Master/Media Playlist，并用 1.5s 防抖缓存减少重复请求；过期列表仅允许 6 秒短暂容错，避免反复播放旧片段。
-  - 同一频道的清单刷新串行执行，按 `EXT-X-MEDIA-SEQUENCE` 与去除 CDN 签名的分片身份识别时间线 gap/回退；只对确认异常补入 `DISCONTINUITY`，正常滑窗不会触发伪重启。
+### 1. 🛡️ 虎牙单路 HTTP-FLV 与 HLS 回退
+
+- 网关默认按 `AL > HS > HW > TX` 选择可用线路。本机回环端点 `/huya-flv/{channelId}` 生成当前签名并将 FFmpeg 重定向到上游 HTTP-FLV 地址。长连接断开时由网关重建 FFmpeg，避免重复接入上游缓存的历史画面。
+- 当选中线路仅提供 HLS 时，网关通过 `/huya-source/{channelId}/stream.m3u8` 解析主清单，在会话中优先沿用同一边缘子清单，并结合节目时间和分片序号判断是否接入新窗口。
 
 ### 2. ⚡ 直播边缘漂移与长时间播放变卡 (Live Edge Drift)
 - **痛点**：HLS 直播采用滑动窗口切片（Sliding Window）。当客户端网络轻微波动或解码延迟，播放位置逐渐落后于最新分片，最终请求到已被服务端删除的旧分片导致 404、严重卡顿、慢动作。
@@ -56,15 +53,15 @@
   - 后台结合 FFmpeg timestamp discontinuity、跳段和 `Non-monotonic DTS` 持续证据识别异常时间线；单次校正先观察，旧证据过期后重新判定，自动恢复共用 90 秒冷却与单频道限流。
   - 恢复前有界保留故障前/故障时清单、FFmpeg 日志、最近 stderr、输出清单和引用分片，用于追查偶发的卡顿或音频变调。
 
-### 3. 🎯 零转码、超低资源消耗 (Zero-Transcoding)
-- 全程采用视频/音频流直通复制（`-c:v copy -c:a copy`），无 CPU/GPU 软硬重编码损耗，即便在软路由、NAS（群晖/威联通/Unraid/飞牛 OS）等低功耗设备上亦可轻松并发多路 4K/原画推流。
+### 3. 🎯 优先转封装，按需兼容转码
+- 兼容的直播音视频可以直接复制到 HLS 分片。等待画面与直播编码不兼容，或 YouTube 返回 VP9 / AV1 视频等情况，需要额外的编码算力。
 
 ### 4. 🔗 智能链接净化与自动秒级识别
 - 任意粘贴包含复杂长追踪参数（如 `?hotRank=...&session_id=...`）的直播链接，系统自动过滤并净化为标准 URL；
-- 平台全自动识别，无需手动选择虎牙/斗鱼/B站，自动拉取真实频道名称与房间号。
+- 面板识别虎牙、斗鱼和 B 站的直播间，也能区分 YouTube 单场视频与频道直播入口。
 
 ### 5. ⚡ 平台 Cookie 权威真伪鉴权 & 定时健康巡检
-- 直连各大平台官方鉴权接口，实时验证 Cookie 真伪与大会员状态；
+- 虎牙、斗鱼和 B 站按平台接口检查登录状态。YouTube 显示 Cookie 配置状态，直播解析返回该会话可选的画质。
 - 后台守护进程每隔 **30 分钟** 自动进行静默健康巡检；
 - 大盘卡片极简状态联动，过期失效时自动以 **🔴 已过期** 红色醒目预警。
 
@@ -106,6 +103,12 @@
       <td align="center" nowrap>4K / 原画 1080P60</td>
       <td align="left" nowrap>支持大会员高码率/高帧率流、Cookie 鉴权</td>
     </tr>
+    <tr>
+      <td align="left" nowrap><strong>YouTube Live</strong></td>
+      <td align="center" nowrap>单场直播 / 频道追播</td>
+      <td align="center" nowrap>默认优先 2160p60</td>
+      <td align="left">默认匿名，可选 Cookie、标题筛选和画质上限</td>
+    </tr>
   </tbody>
 </table>
 
@@ -114,15 +117,15 @@
 ## 🏗️ 架构流程图
 
 ```text
-[虎牙 / 斗鱼 / B站 CDN 直播源]
+[虎牙 / 斗鱼 / B站 / YouTube Live]
              │
              ▼ (平台 API 解析 & 动态签名计算)
 [LiveStreamGateway 中继网关 (Windows / NAS)]
              │
-             ├─► [内置透明反向代理] ──► 动态重签 HLS / 扁平化主索引 / 剥除 ENDLIST
+             ├─► [上游接入] ──► 虎牙 HTTP-FLV / HLS 回退、YouTube 清单或自适应分片
              │          │
              │          ▼
-             ├─► [FFmpeg 守护引擎] ──► 极速切片 (Copy Mode, 2s/片, 零编解码)
+             ├─► [FFmpeg 守护引擎] ──► 合并音视频、转封装或按需转码，输出 HLS
              │          │
              │          ▼
              └─► [Kestrel HTTP 服务 (默认端口 9898)]
@@ -148,7 +151,7 @@
 - 📊 **实时状态大盘**：实时展示当前活跃推流数、服务运行时间、各频道推流状态与重试计数；
 - 📺 **频道热重载管理**：在网页端直接**添加、编辑、删除**频道，或者**一键开关、一键重启推流**；支持拖动直播卡片调整频道顺序并自动持久化，改动**实时热生效，无需重启服务**；
 - 🔗 **一键识别录入**：粘贴任意直播间复杂链接，一键净化并自动识别平台、标题与房间号；
-- 🍪 **平台 Cookie 折叠管理**：固定支持三大平台，支持折叠编辑、一键真伪鉴权检测与定时自动巡检；
+- 🍪 **平台 Cookie 管理**　虎牙、斗鱼和 B 站可检测登录状态。YouTube 可粘贴或导入 Cookie，卡片分别显示配置状态及实播画质。
 - ▶️ **内置 HLS 试播播放器**：采用 hls.js 并监控 PTS/音频解码与真实播放进度；检测到未标记时间线跳变、音频参数变化或持续停滞时，会释放旧 MediaSource 并有界重建播放器；
 - 📋 **一键复制 M3U 订阅源**：一键复制 Jellyfin / IPTV 调谐器链接。
 - 🔐 **管理员登录保护**：未设置密码时自动进入 Web 首次使用引导；频道、Cookie、主机地址、指标等所有管理 API 均需要登录，密码仅保存 PBKDF2 加盐哈希，支持退出登录和在线修改密码；
@@ -159,6 +162,25 @@
 > Jellyfin/IPTV 的播放端点不要求网页登录，因此管理会话过期不会导致断流。默认启用 6 位数字令牌鉴权；关闭后将使用 `/jellyfin.m3u` 与 `/live/*` 无令牌地址，任何能访问服务端口的设备均可播放，只应在完全不对公网开放的可信局域网中使用。纯 HTTP 无法防止令牌被同网段窃听，跨越不可信网络时请配置 HTTPS 反向代理。
 
 ---
+
+## ▶️ YouTube 单场直播与频道追播
+
+在「添加直播频道」中选择要保存的入口。两种方式都可加入现有的 Jellyfin / IPTV 播放列表。
+
+| 观看方式 | 在网关中填写 | 开播与结束 |
+|---|---|---|
+| 指定一场比赛 | YouTube 的 `watch?v=…`、`youtu.be/…`、`/live/视频ID` 或 `/embed/视频ID` 地址 | 始终跟随这个视频 ID。该场结束后显示「直播已结束」，每 6 小时复查一次。 |
+| 跟随多日赛事 | 例如 `https://www.youtube.com/@pgl/live`。也支持 `/channel/UC…`、`/c/…`、`/user/…` 入口及其 `/live`、`/streams` 形式。 | 当前没有匹配的直播时等待开播；下一场符合条件的直播会接入同一个频道。 |
+
+**同时追 A/B 舞台**　用同一频道入口添加两个网关频道，在「标题筛选」分别填写 `[A]` 和 `[B]`。筛选按标题包含的文字匹配，忽略大小写。留空时优先使用频道当前的直播；填写时在最近 15 项直播列表中查找对应舞台。同一入口、同一 Cookie 身份的列表共享 90 秒。
+
+**画质上限**　在网关的「添加 / 编辑直播频道 → 画质等级」中选择。自动档优先选择最高 `2160p60`。未开播或已预约时也可预选 `2160p60`、`1440p60`、`1080p60`、`1080p`、`720p60`、`720p` 或 `480p`。开播后先选同时满足分辨率和帧率上限的最高档。如果只有帧率超限，网关保留分辨率上限，优先选该分辨率的最低可用帧率；如果所有分辨率都超限，则选最低可用分辨率及其最低帧率。例如预设 `1080p`、上游仅有 `1080p60` 和 `720p60`，实际会选 `1080p60`。频道卡片显示网关已输出分片的实测画质。Jellyfin 再次转码后的设备端画质可在 Jellyfin 播放信息中查看。
+
+**登录态与重试**　公开直播默认匿名解析。可在「管理平台 Cookie → YouTube → 编辑」粘贴 YouTube 网页请求的单行 Cookie，或导入仅含 YouTube 域名的 Netscape 格式 `cookies.txt`。未开播或已预约每 2～3 分钟探测一次；遇到人机验证或 Cookie 失效，重试间隔依次为 5、15、30 分钟，普通解析错误则为 60、120、300 秒。换 Cookie、保存频道或手动重启频道会重置对应退避。可用画质取决于上游给当前会话提供的音视频格式。
+
+**转封装与转码**　网关会检查常规 HLS / DASH 和实时自适应分片，配对同一直播的音视频轨。若自适应分片启动检查失败，会尝试可用的常规源。H.264 / H.265 视频可直接复制；需要转为 H.264 时，360p～2160p 可探测适合本机的硬件编码器，按分辨率和帧率设置码率，硬件不可用时使用软件编码。
+
+Windows 发布包和 Docker 镜像均内置 yt-dlp 和 Deno。从源码运行时，可将两者放在网关程序目录、加入系统 `PATH`，或用 `LIVESTREAMGATEWAY_YTDLP_PATH` 和 `LIVESTREAMGATEWAY_DENO_PATH` 指定可执行文件的绝对路径。
 
 ## 📺 等待开播与直播中断提示
 
@@ -174,9 +196,11 @@
 
 ## 🛣️ 虎牙线路质量检测与自动恢复
 
-虎牙推流会保留平台返回的备用 CDN。在同一会话最近 30 秒内出现至少两个独立分片的真实取片失败，或输出清单停滞时，后台会按需独立抽样探测线路；单次时间戳校正、同一片的多条伴随错误不会直接触发切线。
+虎牙频道默认通过单条 HTTP-FLV 线路拉流。上游连接中断后，网关重新启动 FFmpeg，继续向原有 Jellyfin 和电视播放地址输出。当前线路可用时继续使用该线路，确认线路异常后才切换到通过探测的备线。
 
-- **自动切线**。当 FFmpeg 在 30 秒内至少两次报告输入分片过期、两次相隔至少 5 秒，且输出清单连续 10 秒没有新分片时，网关会探测备用线路。即使当前线路的子清单无法独立验证，或抽样时暂时恢复正常，也可以依据这次持续停滞切线。原有按探测确认当前线路质量故障的恢复方式继续生效。
+当选中线路只提供 HLS 时，网关使用 HLS 拉流。在同一会话最近 30 秒内出现至少两个独立分片的真实取片失败，或输出清单停滞时，后台会按需独立抽样探测线路。
+
+- **自动切线**。如果本机 FFmpeg 支持分片重试，虎牙分片首次打开失败时会再尝试一次，重试后仍被跳过才计入丢片。旧版 FFmpeg 继续按打开失败记录。当 30 秒内有两个不同编号的分片丢失，或两次报告分片过期且相隔至少 5 秒，网关会结合实际出片情况判断。输出连续 10 秒没有新分片、备线取片也通过验证时，即使当前线路的子清单无法独立探测，仍可切到备线。输出已经恢复时继续使用当前线路。
 - **备用线路验证**。只有备用线路清单推进、两个完整 TS 分片通过封装检查、下载用时不超过其媒体时长的 65%，网关才会切换。依据持续丢片切线时，网关会在探测结束和实际切换前核对最后一个输出分片的序号，期间已产出新片就取消该次切换。
 - **清单超时后退出**。如果 FFmpeg 在清单重载超时、分片过期后异常退出，网关会在恢复规则允许时重新验证备线。同一退出会话最多发起一轮备线探测，面板或播放器同时重试也只触发一次恢复。备线验证通过后才切换，否则按原线路的恢复规则重建。
 - **控制恢复频率**：线路最短驻留 90 秒，探测冷却 30 秒，失败线路隔离 3 分钟；切线、时间线恢复、FFmpeg 退出和输出停滞共用每频道 90 秒冷却、10 分钟最多 3 次的自动恢复预算。全部候选失败时保留当前线路并退避，不会来回盲切。
@@ -184,7 +208,7 @@
 - **可追查记录**：每频道 HLS 目录的 `lifecycle.log` / `lifecycle.previous.log` 记录 UTC 时间、线路 CDN/主机、探测结果和恢复原因；日志有界轮转，不记录签名地址、Cookie 或播放令牌。探测是传输与 TS 封装层检查，不等于长期播放或音视频解码保证。
 - **定位清单卡顿**。在频道日志中查找 `event=playlist-refresh`。记录包含本机刷新锁的等待时间、主清单和子清单各自的 HTTP 状态及响应头和正文耗时。失败时还会记录具体阶段，以及是否使用短期缓存。正常刷新按分钟采样，耗时达到 2 秒的刷新单独记录。因清单超时退出而切线的记录包含 `evidence=playlist-timeout-exit`。
 
-备用探测不经过正式 HLS 代理，不更改正在使用的缓存；输出 TS 仍保持直连，不增加全量分片缓存代理。探测只接受可信虎牙域名的同源 TS（可跟随一层首个 variant），不跟随 HTTP 重定向、不请求 IP 地址型候选。此类无法验证的线路不会被冒充为可用备线，也不会仅因探测不支持而切走原线路；原有播放链路不受此限制。没有可验证的备用线路时不会强行切换。
+备用线路独立探测。FLV 探测校验文件头并读取实际流数据，HLS 探测可读取可信虎牙入口返回的公网 IP 子清单，验证分片时使用该子清单的源站。
 
 ---
 
@@ -250,7 +274,7 @@
 
 ## 🐳 Docker / NAS 极速部署
 
-本项目提供了官方多架构 Docker 镜像（支持 `linux/amd64` 与 `linux/arm64`），完美适配 **群晖 (Synology)、威联通 (QNAP)、Unraid、飞牛 OS (fnOS)、TrueNAS 及 Linux 软路由**。
+官方 Docker 镜像支持 `linux/amd64` 与 `linux/arm64`。以下示例固定使用 `ghcr.io/yafeiml/livestreamgateway:2.0.0`；希望跟随最新发布时可将标签改为 `latest`。
 
 ### 方式 1：Docker Compose 一键启动（推荐）
 
@@ -259,7 +283,7 @@
 ```yaml
 services:
   live-stream-gateway:
-    image: ghcr.io/yafeiml/livestreamgateway:latest
+    image: ghcr.io/yafeiml/livestreamgateway:2.0.0
     container_name: live-stream-gateway
     restart: unless-stopped
     ports:
@@ -295,8 +319,8 @@ services:
 
 在同级目录下执行启动：
 ```bash
-# 1. 复制一份初始配置文件（若已有可跳过）
-curl -sSL https://raw.githubusercontent.com/Yafeiml/LiveStreamGateway/main/config.example.json -o config.json
+# 1. 首次部署时取示例配置，升级时沿用已有文件
+test -e config.json || curl -fsSL https://raw.githubusercontent.com/Yafeiml/LiveStreamGateway/v2.0.0/config.example.json -o config.json
 
 # 2. 启动容器
 docker compose up -d
@@ -312,6 +336,8 @@ docker compose ps
 > 活动的媒体连续性异常会使 `/api/health` 和 `/api/ready` 暂时返回 HTTP 503，Docker 因此可能短暂显示 `unhealthy`；程序会在容器内自动重建异常频道，当前 Compose 不会因该状态重启整个容器。证据快照位于 `hls_stream/<频道>/diagnostics/`；该目录在 tmpfs 中，可跨单频道 FFmpeg 重启保留，但容器重建后不保证存在。
 
 #### 🔄 Docker 一键升级
+
+使用固定标签时，先将 Compose 中的镜像标签改为目标版本，再在原目录拉取镜像并重建容器。保留现有 `config.json` 挂载。
 - **Windows 用户**：直接双击仓库自带的 `upgrade.bat` 脚本即可全自动拉取最新镜像、平滑更新并清理旧镜像。
 - **Linux / NAS 用户**：在 `docker-compose.yml` 所在目录执行：
   ```bash
@@ -328,7 +354,7 @@ docker run -d \
   -v $(pwd)/config.json:/app/config.json \
   --tmpfs /app/hls_stream:size=512M \
   -e TZ=Asia/Shanghai \
-  ghcr.io/yafeiml/livestreamgateway:latest
+  ghcr.io/yafeiml/livestreamgateway:2.0.0
 ```
 
 容器启动后，请访问 `http://<NAS的IP>:9898`，按照[首次访问引导](#admin-password-setup)在面板中创建密码并进入管理界面。
@@ -358,7 +384,7 @@ docker run -d \
 ### 步骤 1：准备运行环境
 1. 确保安装了 [.NET 10 Runtime / SDK](https://dotnet.microsoft.com/download/dotnet/10.0)（如果从 [Releases](https://github.com/Yafeiml/LiveStreamGateway/releases) 下载独立版则无需安装 .NET，解压即跑）。
 2. **准备 FFmpeg**（支持以下任选一种方式）：
-   - **方式 1（最简单）**：从 Releases 直接下载打包好的完整压缩包（已内置官方精简版 `ffmpeg.exe`）。
+   - **方式 1（最简单）**：从 Releases 下载 Windows x64 完整压缩包，其中包含 `ffmpeg.exe`、`yt-dlp.exe` 和 `deno.exe`。
    - **方式 2（环境变量）**：程序会**自动扫描系统 `PATH` 环境变量**，已有 FFmpeg 的电脑无需额外配置。
    - **方式 3（Windows 终端一行命令安装）**：在终端运行 `winget install Gyan.FFmpeg` 即可全自动安装。
 
@@ -384,7 +410,7 @@ dotnet run
 # 源码运行 Windows 托盘模式
 dotnet run -p:EnableWindowsTray=true
 
-# 发布 Windows x64 独立版（FFmpeg 需另外准备，或使用 Releases 完整包）
+# 自行发布 Windows x64 独立版时另配 FFmpeg；接入 YouTube 还需 yt-dlp 和 Deno
 dotnet publish LiveStreamGateway.csproj -c Release -r win-x64 --self-contained true -p:EnableWindowsTray=true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ./publish-win-x64
 ```
 
@@ -402,6 +428,9 @@ dotnet test --solution LiveStreamGateway.sln -c Release
 
 # Windows 专用回归测试（仅在 Windows 上运行）
 dotnet test --project tests/LiveStreamGateway.Windows.Tests/LiveStreamGateway.Windows.Tests.csproj -c Release
+
+# YouTube 画质选择前端测试
+node --test tests/web/youtube-qualities.test.cjs
 
 # 使用 Coverlet 收集跨平台测试覆盖率
 dotnet test --project tests/LiveStreamGateway.Tests/LiveStreamGateway.Tests.csproj -c Release --coverlet
@@ -512,17 +541,18 @@ dotnet test --project tests/LiveStreamGateway.Tests/LiveStreamGateway.Tests.cspr
 #### 2. `CookieProfiles`（凭据池）
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
-| `Key` (如 `huya`) | string | 平台代号（`huya` / `douyu` / `bilibili`） |
-| `Value` | string | 从浏览器 F12 抓取的直播平台完整 Cookie 字符串（配置后可直接获取最高原画/蓝光 4K 码率） |
+| `Key` (如 `huya`) | string | 平台代号（`huya` / `douyu` / `bilibili` / `youtube`） |
+| `Value` | string | 管理面板支持粘贴各平台的 Cookie。YouTube 会将粘贴的内容转换为 yt-dlp 使用的格式，也支持导入已有的 `cookies.txt`。可选画质由平台提供。 |
 
 #### 3. `Channels`（频道列表）
 | 字段 | 类型 | 必填 | 说明 |
 | :--- | :--- | :---: | :--- |
 | `Id` | string | 是 | 频道唯一英文字符串标识（用于 HLS 路由与缓存目录命名，如 `huya_eslcs`） |
 | `Name` | string | 是 | 频道显示名称（在 Jellyfin / IPTV 电视列表中展示的频道名） |
-| `Platform` | string | 是 | 直播平台代号：可选 `huya` (虎牙)、`douyu` (斗鱼)、`bilibili` (B站) |
+| `Platform` | string | 是 | 可选 `huya`（虎牙）、`douyu`（斗鱼）、`bilibili`（B 站）、`youtube`（YouTube 单场或频道直播） |
 | `Url` | string | 是 | 直播间的完整网页 URL（支持房间号、靓号或个性域名） |
-| `Quality` | string | 否 | 画质偏好：`OD`(原画) / `BD`(蓝光) / `HD`(超清) / `SD`(高清)，默认 `OD` |
+| `TitleFilter` | string | 否 | YouTube 频道入口的标题筛选，忽略大小写；例如 `[A]`。留空时跟随当前直播。 |
+| `Quality` | string | 否 | 虎牙、斗鱼、B 站可用 `OD`（原画）/ `BD`（蓝光）/ `HD`（超清）/ `SD`（高清）。YouTube 支持自动或指定清晰度与帧率，如 `2160p60`。 |
 | `CookieProfileKey` | string | 否 | 关联的 CookieProfile 键名（如 `huya`），留空或不填则使用免登录画质 |
 | `Enable` | bool | 否 | **频道开关**：`true` 正常拉流并导出到 M3U；`false` 禁用该频道（自动释放进程且不显示在列表中） |
 

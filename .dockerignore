@@ -14,5 +14,10 @@ ffmpeg.exe
 ffmpeg
 ffprobe.exe
 ffprobe
+**/cookies.txt
+**/yt-dlp.exe
+**/deno.exe
+**/yt-dlp
+**/deno
 *.zip
 *.tar.gz

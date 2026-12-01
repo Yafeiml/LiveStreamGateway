@@ -6,7 +6,7 @@ let appState = {
     status: null,
     config: null,
     cookieStatuses: {},
-    cookieEditors: { huya: false, douyu: false, bilibili: false },
+    cookieEditors: { huya: false, douyu: false, bilibili: false, youtube: false },
     editingChannelId: null,
     hlsPlayer: null,
     hlsRetryTimer: null,
@@ -31,6 +31,7 @@ let appState = {
     previewRecoveryExhausted: false,
     pollTimer: null,
     urlDebounceTimer: null,
+    channelInfoRequest: null,
     channelDrag: null,
     channelOrderSaving: false,
     authenticated: false,
@@ -40,6 +41,13 @@ let appState = {
 };
 
 const PREVIEW_MAX_RELOAD_ATTEMPTS = 6;
+const cookiePlatforms = ['huya', 'douyu', 'bilibili', 'youtube'];
+const platformFullNames = {
+    huya: '虎牙直播',
+    douyu: '斗鱼直播',
+    bilibili: '哔哩哔哩直播',
+    youtube: 'YouTube 直播'
+};
 const PREVIEW_MAX_MEDIA_RECOVERIES = 2;
 const PREVIEW_MAX_HARD_RECOVERIES = 3;
 const PREVIEW_HARD_RECOVERY_COOLDOWN_MS = 8000;
@@ -106,11 +114,23 @@ function setupEventListeners() {
     const channelsContainer = document.getElementById('channels-container');
     channelsContainer?.addEventListener('pointerdown', beginChannelDrag);
     channelsContainer?.addEventListener('keydown', handleChannelOrderKeydown);
+    channelsContainer?.addEventListener('click', event => {
+        const button = event.target.closest('button[data-channel-action]');
+        if (!button) return;
+        const id = button.closest('.channel-card')?.dataset.channelId;
+        const channel = appState.status?.channels?.find(ch => ch.id === id);
+        if (!channel) return;
+        if (button.dataset.channelAction === 'preview') openPreviewModal(id, channel.name, channel.hlsUrl);
+        if (button.dataset.channelAction === 'delete') deleteChannel(id, channel.name);
+    });
 
     // Manage Cookies Button
     document.getElementById('btn-manage-cookies')?.addEventListener('click', () => {
         openCookieModal();
     });
+    const youtubeFile = document.getElementById('youtube-cookie-file');
+    document.getElementById('btn-import-youtube')?.addEventListener('click', () => youtubeFile.click());
+    youtubeFile?.addEventListener('change', importYouTubeCookie);
 
     // Copy stream url button inside preview modal
     document.getElementById('btn-copy-stream-url')?.addEventListener('click', () => {
@@ -178,7 +198,7 @@ function lockManagement(message = '') {
     appState.previewToken++;
     resetPreviewPlayback();
 
-    document.querySelectorAll('.modal-backdrop.active').forEach(modal => modal.classList.remove('active'));
+    document.querySelectorAll('.modal-backdrop.active').forEach(modal => closeModal(modal.id));
     document.getElementById('auth-gate')?.classList.remove('authenticated');
     document.getElementById('app-shell')?.setAttribute('inert', '');
     const loginError = document.getElementById('login-error');
@@ -613,12 +633,10 @@ async function loadStatus(showToastOnSuccess = false) {
 function updateCookieStatusSummary() {
     const configured = appState.config?.cookieConfigured || {};
     const statuses = appState.cookieStatuses || {};
-    const platforms = ['huya', 'douyu', 'bilibili'];
-
     let hasExpired = false;
     let configuredCount = 0;
 
-    platforms.forEach(p => {
+    cookiePlatforms.forEach(p => {
         const hasVal = configured[p] === true;
         if (hasVal) {
             configuredCount++;
@@ -632,10 +650,8 @@ function updateCookieStatusSummary() {
     if (summaryEl) {
         if (hasExpired) {
             summaryEl.innerHTML = '<span style="color: var(--danger); font-weight: 600;">⚠️ 存在失效 Cookie</span>';
-        } else if (configuredCount === 3) {
-            summaryEl.innerHTML = '<span style="color: var(--success);">全部已授权 (有效)</span>';
         } else if (configuredCount > 0) {
-            summaryEl.innerHTML = `<span style="color: var(--success);">${configuredCount} 个平台已授权</span>`;
+            summaryEl.innerHTML = `<span style="color: var(--success);">${configuredCount} 个平台已配置</span>`;
         } else {
             summaryEl.innerHTML = '<span style="color: var(--text-muted);">全平台免登录</span>';
         }
@@ -685,12 +701,18 @@ function renderDashboard() {
     }
 
     const canReorder = s.channels.length > 1;
+    const focusedCard = document.activeElement?.matches('.channel-platform-icon')
+        ? document.activeElement.closest('.channel-card') : null;
     container.innerHTML = s.channels.map(ch => createChannelCardHtml(ch, canReorder)).join('');
+    if (focusedCard) {
+        document.getElementById(focusedCard.id)?.querySelector('.channel-platform-icon')?.focus({ preventScroll: true });
+    }
 }
 
 function createChannelCardHtml(ch, canReorder = true) {
-    const platformClass = `platform-${ch.platform?.toLowerCase() || 'huya'}`;
-    const platformName = getPlatformDisplayName(ch.platform);
+    const platform = ch.platform?.toLowerCase();
+    const iconKey = Object.hasOwn(platformFullNames, platform) ? platform : 'unknown';
+    const platformName = platformFullNames[iconKey] || ch.platform || '未知平台';
 
     let statusBadgeClass = 'waiting';
     let statusPillHtml = '';
@@ -716,13 +738,17 @@ function createChannelCardHtml(ch, canReorder = true) {
     } else if (ch.channelState === 'Ready' || ch.statusMessage === '已开播' || ch.statusMessage?.includes('已开播')) {
         statusBadgeClass = 'ready';
         statusPillHtml = `<span class="status-dot-pulse ready"></span><span>已开播</span>`;
+    } else if (ch.channelState === 'Ended') {
+        statusBadgeClass = 'offline';
+        statusPillHtml = '<span class="status-dot-pulse offline"></span><span>直播已结束</span>';
     } else if (ch.channelState === 'Offline' || ch.statusMessage?.includes('未开播')) {
         statusBadgeClass = 'offline';
-        statusPillHtml = `<span class="status-dot-pulse offline"></span><span>未开播</span>`;
+        const label = ch.platform === 'youtube' && ch.statusMessage === '已预约' ? '已预约' : '未开播';
+        statusPillHtml = `<span class="status-dot-pulse offline"></span><span>${label}</span>`;
     } else if (ch.channelState === 'Starting' || ch.channelState === 'Restarting' || ch.statusMessage?.includes('启动') || ch.statusMessage?.includes('重启')) {
         statusBadgeClass = 'starting';
         statusPillHtml = `<span class="status-dot-pulse starting"></span><span>启动中...</span>`;
-    } else if (ch.statusMessage?.includes('Cookie') || ch.statusMessage?.includes('登录')) {
+    } else if (ch.platform !== 'youtube' && (ch.statusMessage?.includes('Cookie') || ch.statusMessage?.includes('登录'))) {
         statusBadgeClass = 'error';
         statusPillHtml = `<span class="status-dot-pulse error"></span><span>Cookie失效</span>`;
     } else if (ch.channelState === 'Checking' || ch.statusMessage?.includes('检测中') || ch.statusMessage?.includes('初始化')) {
@@ -735,7 +761,7 @@ function createChannelCardHtml(ch, canReorder = true) {
     }
 
     // 平台 Cookie 状态与真伪检测状态展示
-    const platformKey = (ch.platform || 'huya').toLowerCase();
+    const platformKey = platform || 'huya';
     const hasPlatformCookie = appState.config?.cookieConfigured?.[platformKey] === true || ch.isCookieConfigured === true;
     const cookieStatus = appState.cookieStatuses?.[platformKey] || {
         configured: ch.isCookieConfigured ?? hasPlatformCookie,
@@ -746,7 +772,11 @@ function createChannelCardHtml(ch, canReorder = true) {
     };
 
     let cookieDisplayText = `<span class="cookie-tag-inline muted">⚪ 免登录</span>`;
-    if (hasPlatformCookie) {
+    if (platformKey === 'youtube') {
+        cookieDisplayText = hasPlatformCookie
+            ? '<span class="cookie-tag-inline active">已配置</span>'
+            : '<span class="cookie-tag-inline muted">匿名播放</span>';
+    } else if (hasPlatformCookie) {
         if (cookieStatus.isValid === false && !cookieStatus.isNetworkError) {
             // 明确确认过期，高亮红字
             cookieDisplayText = `<span class="cookie-tag-inline expired" title="${escapeHtml(cookieStatus.message || 'Cookie已失效')}">🔴 已过期</span>`;
@@ -762,7 +792,7 @@ function createChannelCardHtml(ch, canReorder = true) {
         (ch.isLive || ch.channelState === 'Ready' || ch.channelState === 'Offline');
     const previewTitle = ch.channelState === 'Offline' ? '打开频道，等待开播' : '试播';
     const previewBtnHtml = canPreview
-        ? `<button class="btn-icon" onclick="openPreviewModal('${ch.id}', '${escapeHtml(ch.name)}', '${ch.hlsUrl}')" title="${previewTitle}" aria-label="${previewTitle}">
+        ? `<button class="btn-icon" data-channel-action="preview" title="${previewTitle}" aria-label="${previewTitle}">
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
                     <polygon points="6 3 20 12 6 21 6 3"></polygon>
                 </svg>
@@ -792,7 +822,11 @@ function createChannelCardHtml(ch, canReorder = true) {
                                 <circle cx="13" cy="15" r="1.4"></circle>
                             </svg>
                         </button>
-                        <span class="platform-pill ${platformClass}">${platformName}</span>
+                        <span class="channel-platform-icon platform-${iconKey}" role="img" tabindex="0" aria-label="${escapeHtml(platformName)}">
+                            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                                <use href="#platform-icon-${iconKey}"></use>
+                            </svg>
+                        </span>
                         <h3 class="channel-name" title="${escapeHtml(ch.name)}">${escapeHtml(ch.name)}</h3>
                     </div>
                     <span class="status-pill ${statusBadgeClass}" title="${escapeHtml(statusTitle)}">${statusPillHtml}</span>
@@ -804,9 +838,13 @@ function createChannelCardHtml(ch, canReorder = true) {
                         <span class="info-value">${escapeHtml(ch.id)}</span>
                     </div>
                     <div class="info-item">
-                        <span class="info-label">画质等级:</span>
-                        <span class="info-value">${escapeHtml(ch.quality || 'OD')}</span>
+                        <span class="info-label">${platformKey === 'youtube' ? '所选画质:' : '画质等级:'}</span>
+                        <span class="info-value">${escapeHtml(platformKey === 'youtube' ? youtubeQualityLabel(ch.quality) : ch.quality || 'OD')}</span>
                     </div>
+                    ${platformKey === 'youtube' && ch.enable ? `<div class="info-item">
+                        <span class="info-label">实际输出:</span>
+                        <span class="info-value">${escapeHtml(ch.actualQuality ? youtubeQualityLabel(ch.actualQuality) : '—')}</span>
+                    </div>` : ''}
                     <div class="info-item">
                         <span class="info-label">Cookie 授权:</span>
                         <span class="info-value">${cookieDisplayText}</span>
@@ -839,7 +877,7 @@ function createChannelCardHtml(ch, canReorder = true) {
                             <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path>
                         </svg>
                     </button>
-                    <button class="btn-icon btn-danger-outline" onclick="deleteChannel('${ch.id}', '${escapeHtml(ch.name)}')" title="删除频道">
+                    <button class="btn-icon btn-danger-outline" data-channel-action="delete" title="删除频道">
                         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
                             <polyline points="3 6 5 6 21 6"></polyline>
                             <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
@@ -1136,6 +1174,7 @@ function getPlatformDisplayName(platform) {
         case 'huya': return '虎牙';
         case 'douyu': return '斗鱼';
         case 'bilibili': return 'B站';
+        case 'youtube': return 'YouTube';
         default: return platform || '未知';
     }
 }
@@ -1146,6 +1185,7 @@ function getPlatformDisplayName(platform) {
 
 function detectPlatformFromUrl(rawUrl) {
     if (!rawUrl) return 'huya';
+    if (youtubeAddress(rawUrl)) return 'youtube';
     const str = rawUrl.toLowerCase();
     if (str.includes('bilibili.com') || str.includes('b23.tv')) return 'bilibili';
     if (str.includes('douyu.com')) return 'douyu';
@@ -1153,10 +1193,79 @@ function detectPlatformFromUrl(rawUrl) {
     return 'huya';
 }
 
+function youtubeAddress(rawUrl) {
+    try {
+        const input = rawUrl.trim();
+        const url = new URL(input.includes('://') ? input : 'https://' + input);
+        if (['youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be', 'www.youtu.be'].includes(url.hostname)) return url;
+    } catch { /* An incomplete URL is normal while typing. */ }
+    return null;
+}
+
+function youtubeSourceUrl(rawUrl) {
+    const url = youtubeAddress(rawUrl);
+    if (!url || !['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.port) return '';
+    const input = rawUrl.trim();
+    const absolute = input.includes('://') ? input : 'https://' + input;
+    const match = absolute.match(/^https?:\/\/(?:(?:www\.|m\.)?youtube\.com|(?:www\.)?youtu\.be)(?::\d+)?(\/[^?#]*)(?:[?#].*)?$/i);
+    if (!match || /[\s\\<>"\u0000-\u001f\u007f]/u.test(input)) return '';
+    const parts = match[1].replace(/\/$/, '').slice(1).split('/');
+    const shortLink = url.hostname === 'youtu.be' || url.hostname === 'www.youtu.be';
+    let id;
+    if (shortLink && parts.length === 1) id = parts[0];
+    else if (!shortLink && parts.length === 1 && parts[0] === 'watch' && url.searchParams.getAll('v').length === 1) id = url.searchParams.get('v');
+    else if (!shortLink && parts.length === 2 && ['live', 'embed'].includes(parts[0])) id = parts[1];
+    if (id && /^[A-Za-z0-9_-]{11}$/.test(id)) return 'https://www.youtube.com/watch?v=' + id;
+    if (shortLink) return '';
+    const handle = parts[0].startsWith('@');
+    const baseLength = handle ? 1 : 2;
+    if (parts.length !== baseLength && !(parts.length === baseLength + 1 && ['live', 'streams'].includes(parts[baseLength]))) return '';
+    if (!handle && !['channel', 'c', 'user'].includes(parts[0])) return '';
+    let name;
+    try { name = decodeURIComponent(handle ? parts[0].slice(1) : parts[1]); } catch { return ''; }
+    if (parts[0] === 'channel' ? !/^UC[A-Za-z0-9_-]{22}$/.test(name) :
+        name.length > 100 || !/^[\p{L}\p{M}\p{N}._·-]+$/u.test(name) || !/[\p{L}\p{N}]/u.test(name)) return '';
+    return 'https://www.youtube.com/' + (handle ? '@' : parts[0] + '/') + encodeURIComponent(name) + '/live';
+}
+
+const YOUTUBE_QUALITY_PRESETS = ['2160p60', '1440p60', '1080p60', '1080p', '720p60', '720p', '480p'];
+
+function youtubeQualityLabel(value) {
+    if (!value || /^(auto|OD)$/i.test(value)) return '自动（最高 4K60，按源回退）';
+    if (/^2160p/i.test(value)) return value + ' 4K';
+    if (/^(1080|1440)p/i.test(value)) return value + ' HD';
+    return value;
+}
+
+function youtubeQualityHint(text, showPresets = false) {
+    const hint = document.getElementById('channel-quality-hint');
+    if (showPresets) {
+        text = [text, '未开播时可先选画质上限。开播后优先按上限匹配或向下回退，源没有更低档位时使用最接近的可用档。'].filter(Boolean).join(' ');
+    }
+    hint.textContent = text;
+    hint.hidden = !text;
+}
+
+function setYoutubeQualities(qualities, selection, loaded = qualities.length > 0) {
+    const field = document.getElementById('channel-quality');
+    const format = /^[1-9]\d{1,3}p(?:[1-9]\d{0,2})?$/;
+    const current = format.test(selection) ? selection : 'auto';
+    const available = [...new Set(qualities.filter(q => typeof q === 'string' && format.test(q)))];
+    const choices = available.length ? available : YOUTUBE_QUALITY_PRESETS;
+    const options = [new Option(youtubeQualityLabel('auto'), 'auto')];
+    if (current !== 'auto' && !choices.includes(current)) {
+        options.push(new Option(youtubeQualityLabel(current) + (loaded && available.length ? '（当前未提供）' : ''), current));
+    }
+    for (const choice of choices) options.push(new Option(youtubeQualityLabel(choice), choice));
+    field.replaceChildren(...options);
+    field.value = current;
+}
+
 function sanitizeUrl(rawUrl, platform) {
     if (!rawUrl) return '';
     let str = rawUrl.trim();
 
+    if (platform === 'youtube') return youtubeSourceUrl(str);
     if (platform === 'bilibili' || str.includes('bilibili.com') || str.includes('b23.tv')) {
         const m = str.match(/(?:live\.bilibili\.com\/|b23\.tv\/)(\d+)/i);
         if (m) return `https://live.bilibili.com/${m[1]}`;
@@ -1175,8 +1284,20 @@ function sanitizeUrl(rawUrl, platform) {
 }
 
 function updatePlatformUi(platform, isUserUrlPresent = false) {
-    if (platform) {
-        document.getElementById('channel-platform').value = platform;
+    document.getElementById('channel-platform').value = platform || 'huya';
+    const field = document.getElementById('channel-quality');
+    const source = platform === 'youtube' ? (youtubeSourceUrl(document.getElementById('channel-url').value) || 'youtube') : '';
+    document.getElementById('youtube-title-filter-group').hidden = !source.endsWith('/live');
+    if (source !== (field.dataset.source || '')) {
+        if (source) {
+            if (!field.dataset.standard) field.dataset.standard = JSON.stringify(Array.from(field.options, option => [option.text, option.value]));
+            setYoutubeQualities([], 'auto');
+            youtubeQualityHint(source === 'youtube' ? '请输入 YouTube 单场直播或频道链接。' : '正在获取可选画质…', source !== 'youtube');
+        } else {
+            field.replaceChildren(...JSON.parse(field.dataset.standard).map(pair => new Option(...pair)));
+            youtubeQualityHint('');
+        }
+        field.dataset.source = source;
     }
     const badge = document.getElementById('detected-platform-badge');
     const cookieText = document.getElementById('channel-cookie-status-text');
@@ -1198,16 +1319,16 @@ function updatePlatformUi(platform, isUserUrlPresent = false) {
     if (badge) {
         badge.style.display = 'inline-flex';
         badge.className = `detected-platform-tag tag-${platform}`;
-        badge.innerHTML = `🏷️ 已识别平台：<strong>${pName}直播</strong> (链接已自动规范化)`;
+        badge.textContent = '已识别平台：' + pName;
     }
 
     if (cookieText && cookieBox) {
         if (hasCookie) {
             cookieBox.className = 'static-field-display active';
-            cookieText.innerHTML = `<strong>已授权</strong> (已自动绑定)`;
+            cookieText.textContent = platform === 'youtube' ? '使用已配置的 Cookie' : '已授权（已自动绑定）';
         } else {
             cookieBox.className = 'static-field-display';
-            cookieText.innerHTML = `免登录模式 (可在平台Cookie中配置)`;
+            cookieText.textContent = platform === 'youtube' ? '匿名播放' : '免登录模式（可在平台 Cookie 中配置）';
         }
     }
 }
@@ -1216,13 +1337,16 @@ function onUrlInput() {
     clearTimeout(appState.urlDebounceTimer);
     const urlInput = document.getElementById('channel-url');
     const rawVal = urlInput?.value?.trim() || '';
+    const platform = detectPlatformFromUrl(rawVal);
+    if (appState.channelInfoRequest && appState.channelInfoRequest.url !== sanitizeUrl(rawVal, platform)) {
+        appState.channelInfoRequest.controller.abort();
+    }
 
     if (!rawVal) {
         updatePlatformUi(null, false);
         return;
     }
 
-    const platform = detectPlatformFromUrl(rawVal);
     updatePlatformUi(platform, true);
 
     // 400ms 防抖自动清理 URL 并自动识别名称
@@ -1256,7 +1380,20 @@ function onUrlBlur() {
     }
 }
 
+function youtubeTitleFilter() {
+    return document.getElementById('youtube-title-filter-group').hidden ? '' : document.getElementById('youtube-title-filter').value.trim();
+}
+
+function onYouTubeFilterInput() {
+    clearTimeout(appState.urlDebounceTimer);
+    appState.channelInfoRequest?.controller.abort();
+    const id = document.getElementById('channel-id');
+    if (!id.disabled && id.value === id.dataset.suggested) id.value = '';
+    appState.urlDebounceTimer = setTimeout(() => autoFetchChannelInfo(true), 400);
+}
+
 async function autoFetchChannelInfo(silent = false) {
+    clearTimeout(appState.urlDebounceTimer);
     const urlInput = document.getElementById('channel-url');
     const rawUrl = urlInput?.value?.trim();
     const nameInput = document.getElementById('channel-name');
@@ -1271,6 +1408,20 @@ async function autoFetchChannelInfo(silent = false) {
 
     const platform = detectPlatformFromUrl(rawUrl);
     updatePlatformUi(platform, true);
+    const lookupUrl = sanitizeUrl(rawUrl, platform);
+    if (platform === 'youtube' && !lookupUrl) {
+        if (!silent) showToast('请输入单场直播链接或频道入口，例如 youtube.com/@pgl/live', 'warning');
+        return;
+    }
+    const titleFilter = youtubeTitleFilter();
+    if (appState.channelInfoRequest?.url === lookupUrl && appState.channelInfoRequest.titleFilter === titleFilter &&
+        !appState.channelInfoRequest.controller.signal.aborted) return;
+    appState.channelInfoRequest?.controller.abort();
+    const request = { url: lookupUrl, titleFilter, controller: new AbortController() };
+    appState.channelInfoRequest = request;
+    if (platform === 'youtube') youtubeQualityHint('正在获取可选画质…', true);
+    const isCurrent = () => appState.channelInfoRequest === request &&
+        lookupUrl === sanitizeUrl(urlInput.value, detectPlatformFromUrl(urlInput.value)) && titleFilter === youtubeTitleFilter();
 
     if (btn) {
         btn.innerText = '⏳ 识别中...';
@@ -1278,22 +1429,33 @@ async function autoFetchChannelInfo(silent = false) {
     }
 
     try {
-        const res = await apiFetch(`/api/channels/fetch-info?platform=${encodeURIComponent(platform)}&url=${encodeURIComponent(rawUrl)}`);
-        if (res.ok) {
+        const params = new URLSearchParams({ platform, url: platform === 'youtube' ? lookupUrl : rawUrl });
+        if (titleFilter) params.set('titleFilter', titleFilter);
+        const res = await apiFetch('/api/channels/fetch-info?' + params, { signal: request.controller.signal });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        if (isCurrent()) {
             const data = await res.json();
+            if (!isCurrent()) return;
             if (data.cleanUrl && urlInput) {
                 urlInput.value = data.cleanUrl;
             }
             if (data.platform) {
                 updatePlatformUi(data.platform, true);
             }
-            if (data.name && nameInput) {
+            if (platform === 'youtube') {
+                const levels = Array.isArray(data.qualities) ? data.qualities : [];
+                setYoutubeQualities(levels, document.getElementById('channel-quality').value, true);
+                youtubeQualityHint(levels.length ? '' : (data.message || ''), !levels.length);
+            }
+            if (data.name && nameInput && (!silent || !appState.editingChannelId && (!nameInput.value || nameInput.value === nameInput.dataset.suggested))) {
                 nameInput.value = data.name;
+                nameInput.dataset.suggested = data.name;
                 nameInput.classList.add('highlight-flash');
                 setTimeout(() => nameInput.classList.remove('highlight-flash'), 1000);
             }
-            if (data.suggestedId && idInput && !idInput.disabled && (!idInput.value || !appState.editingChannelId)) {
+            if (data.suggestedId && idInput && !idInput.disabled && (!idInput.value || idInput.value === idInput.dataset.suggested)) {
                 idInput.value = data.suggestedId;
+                idInput.dataset.suggested = data.suggestedId;
                 idInput.classList.add('highlight-flash');
                 setTimeout(() => idInput.classList.remove('highlight-flash'), 1000);
             }
@@ -1302,11 +1464,19 @@ async function autoFetchChannelInfo(silent = false) {
             }
         }
     } catch (err) {
+        if (err.name === 'AbortError' || !isCurrent()) return;
+        if (platform === 'youtube') {
+            setYoutubeQualities([], document.getElementById('channel-quality').value);
+            youtubeQualityHint('暂时无法获取实时画质。', true);
+        }
         if (!silent) showToast('识别失败: ' + err.message, 'error');
     } finally {
-        if (btn) {
-            btn.innerText = '✨ 自动识别';
-            btn.disabled = false;
+        if (appState.channelInfoRequest === request) {
+            appState.channelInfoRequest = null;
+            if (btn) {
+                btn.innerText = '✨ 自动识别';
+                btn.disabled = false;
+            }
         }
     }
 }
@@ -1322,11 +1492,12 @@ function openAddChannelModal() {
     document.getElementById('channel-id').disabled = false;
     document.getElementById('channel-name').value = '';
     document.getElementById('channel-url').value = '';
-    document.getElementById('channel-quality').value = 'OD';
+    document.getElementById('youtube-title-filter').value = '';
     document.getElementById('channel-enable').checked = true;
 
     // 默认空状态，不显示任何平台识别或Cookie匹配标签
     updatePlatformUi(null, false);
+    document.getElementById('channel-quality').value = 'OD';
     openModal('modal-channel');
 }
 
@@ -1341,11 +1512,17 @@ function openEditChannelModal(id) {
     document.getElementById('channel-id').disabled = true; // ID 不可修改
     document.getElementById('channel-name').value = channel.name;
     document.getElementById('channel-url').value = channel.url;
-    document.getElementById('channel-quality').value = channel.quality || 'OD';
+    document.getElementById('youtube-title-filter').value = channel.titleFilter || '';
     document.getElementById('channel-enable').checked = channel.enable !== false;
 
     const platform = channel.platform?.toLowerCase() || detectPlatformFromUrl(channel.url);
     updatePlatformUi(platform, true);
+    if (platform === 'youtube') {
+        setYoutubeQualities([], channel.quality);
+        autoFetchChannelInfo(true);
+    } else {
+        document.getElementById('channel-quality').value = channel.quality || 'OD';
+    }
 
     openModal('modal-channel');
 }
@@ -1361,9 +1538,14 @@ async function saveChannel(event) {
     const enable = document.getElementById('channel-enable').checked;
 
     url = sanitizeUrl(url, platform);
+    if (platform === 'youtube' && !url) {
+        showToast('请输入有效的 YouTube 单场直播或频道链接', 'warning');
+        document.getElementById('channel-url').focus();
+        return;
+    }
 
     const payload = {
-        id: appState.editingChannelId || id,
+        id: appState.editingChannelId || (platform === 'youtube' && id === document.getElementById('channel-id').dataset.suggested ? '' : id),
         name,
         platform,
         url,
@@ -1371,9 +1553,11 @@ async function saveChannel(event) {
         cookieProfileKey: platform,
         enable
     };
+    if (platform === 'youtube' && url.endsWith('/live')) payload.titleFilter = youtubeTitleFilter() || null;
 
     try {
-        const res = await apiFetch('/api/channels', {
+        const endpoint = platform === 'youtube' && !appState.editingChannelId ? '/api/channels?createOnly=true' : '/api/channels';
+        const res = await apiFetch(endpoint, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
@@ -1453,12 +1637,41 @@ async function restartChannel(id) {
 }
 
 // -------------------------------------------------------------
-// Platform Cookie Management (固定三大平台)
+// Platform Cookie Management
 // -------------------------------------------------------------
 
 function openCookieModal() {
     renderPlatformCookieCards();
     openModal('modal-cookies');
+}
+
+async function importYouTubeCookie(event) {
+    const input = event.currentTarget;
+    const file = input.files[0];
+    input.value = '';
+    if (!file) return;
+    if (file.size > 256 * 1024) {
+        showToast('Cookie 文件最大为 256 KiB，请只导出 youtube.com 的 Cookie', 'warning');
+        return;
+    }
+    const button = document.getElementById('btn-import-youtube');
+    button.disabled = true;
+    try {
+        const cookie = await file.text();
+        const lines = cookie.split(/\r?\n/).filter(line => line.trim() && (!line.startsWith('#') || line.startsWith('#HttpOnly_')));
+        if (!lines.length || !lines.every(line => {
+            const fields = line.replace(/^#HttpOnly_/, '').split('\t');
+            return fields.length === 7 && /^\.?(?:[a-z\d-]+\.)*youtube\.com$/i.test(fields[0]);
+        })) {
+            showToast('请选择 Netscape 格式的 cookies.txt，仅包含 youtube.com 及其子域。', 'warning');
+            return;
+        }
+        await savePlatformCookie('youtube', '# Netscape HTTP Cookie File\n' + lines.join('\n') + '\n');
+    } catch {
+        showToast('无法导入 YouTube Cookie，请重新选择文件并重试', 'error');
+    } finally {
+        button.disabled = false;
+    }
 }
 
 function togglePlatformCookieEdit(platform, forceState = null) {
@@ -1476,18 +1689,15 @@ function togglePlatformCookieEdit(platform, forceState = null) {
         btnEdit.innerText = nextState ? '🔼 收起' : '✏️ 编辑';
     }
 
-    if (nextState) {
-        const textarea = document.getElementById(`cookie-${platform}`);
-        textarea?.focus();
-    }
+    const textarea = document.getElementById(`cookie-${platform}`);
+    if (nextState) textarea?.focus();
+    else if (textarea) textarea.value = '';
 }
 
 function renderPlatformCookieCards() {
     const configured = appState.config?.cookieConfigured || {};
     const statuses = appState.cookieStatuses || {};
-    const platforms = ['huya', 'douyu', 'bilibili'];
-
-    platforms.forEach(p => {
+    cookiePlatforms.forEach(p => {
         const textarea = document.getElementById(`cookie-${p}`);
         const tag = document.getElementById(`${p}-cookie-tag`);
         const card = document.getElementById(`card-cookie-${p}`);
@@ -1496,11 +1706,10 @@ function renderPlatformCookieCards() {
         const status = statuses[p];
 
         const isConfigured = configured[p] === true;
-        if (textarea && document.activeElement !== textarea) {
-            textarea.value = '';
+        if (textarea) {
             textarea.placeholder = isConfigured
-                ? '已配置且不会回传原文；如需替换，请粘贴新的 Cookie...'
-                : '在此粘贴新的 Cookie...';
+                ? '已配置。如需替换，请粘贴新的 Cookie。'
+                : (p === 'youtube' ? 'name=value; name2=value2' : '在此粘贴新的 Cookie...');
         }
 
         if (card) {
@@ -1509,6 +1718,7 @@ function renderPlatformCookieCards() {
         }
 
         if (btnClear) {
+            btnClear.hidden = !isConfigured;
             btnClear.style.display = isConfigured ? 'inline-block' : 'none';
         }
         if (btnVerify) {
@@ -1516,7 +1726,10 @@ function renderPlatformCookieCards() {
         }
 
         if (tag) {
-            if (!isConfigured) {
+            if (p === 'youtube') {
+                tag.className = 'cookie-badge-status' + (isConfigured ? ' valid' : '');
+                tag.innerHTML = `<span class="status-dot"></span><span class="status-text">${isConfigured ? '已配置' : '匿名播放'}</span>`;
+            } else if (!isConfigured) {
                 tag.className = 'cookie-badge-status';
                 tag.innerHTML = `<span class="status-dot"></span><span class="status-text">未配置 (免登录模式)</span>`;
             } else if (status && status.isValid === true) {
@@ -1612,9 +1825,9 @@ async function verifyAllPlatformCookies() {
     }
 }
 
-async function savePlatformCookie(platform) {
+async function savePlatformCookie(platform, importedCookie = null) {
     const textarea = document.getElementById(`cookie-${platform}`);
-    const cookie = textarea?.value?.trim() || '';
+    const cookie = importedCookie ?? textarea?.value?.trim() ?? '';
     const pName = getPlatformDisplayName(platform);
 
     if (!cookie) {
@@ -1640,6 +1853,10 @@ async function savePlatformCookie(platform) {
             await loadStatus();
             renderPlatformCookieCards();
 
+            if (platform === 'youtube') {
+                showToast('已保存 YouTube Cookie', 'success');
+                return;
+            }
             const st = data.status || appState.cookieStatuses[platform];
             if (st?.isValid) {
                 showToast(`${pName} Cookie 已保存并验证通过 (${st.username || st.message})`, 'success');
@@ -1649,7 +1866,8 @@ async function savePlatformCookie(platform) {
                 showToast(`${pName} Cookie 已清空 (免登录)`, 'success');
             }
         } else {
-            showToast('保存 Cookie 失败', 'error');
+            const data = await res.json().catch(() => ({}));
+            showToast(data.error || '保存 Cookie 失败', 'error');
         }
     } catch (err) {
         showToast('请求失败: ' + err.message, 'error');
@@ -2202,6 +2420,17 @@ function openModal(id) {
 
 function closeModal(id) {
     document.getElementById(id)?.classList.remove('active');
+    if (id === 'modal-cookies') {
+        cookiePlatforms.forEach(platform => togglePlatformCookieEdit(platform, false));
+    }
+    if (id === 'modal-channel') {
+        clearTimeout(appState.urlDebounceTimer);
+        appState.channelInfoRequest?.controller.abort();
+        appState.channelInfoRequest = null;
+        const button = document.getElementById('btn-auto-fetch');
+        button.disabled = false;
+        button.innerText = '✨ 自动识别';
+    }
 }
 
 async function copyTextToClipboard(text, label = '内容', buttonEl = null) {

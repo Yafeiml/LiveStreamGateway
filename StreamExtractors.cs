@@ -486,9 +486,15 @@ namespace LiveStreamGateway
         internal string Suffix { get; }
         internal string AntiCode { get; }
         internal string Ratio { get; }
+        public string? FlvHost { get; }
+        internal string? FlvBaseUrl { get; }
+        internal string? FlvSuffix { get; }
+        internal string? FlvAntiCode { get; }
+        public bool HasHls => !string.IsNullOrEmpty(BaseUrl) && string.Equals(Suffix, "m3u8", StringComparison.OrdinalIgnoreCase);
+        public bool HasFlv => !string.IsNullOrEmpty(FlvBaseUrl) && !string.IsNullOrEmpty(FlvSuffix);
 
         internal HuyaLineCandidate(string cdnType, Uri baseUri, string streamName, string suffix,
-            string antiCode, string ratio)
+            string antiCode, string ratio, Uri? flvBaseUri = null, string? flvSuffix = null, string? flvAntiCode = null)
         {
             CdnType = cdnType.ToUpperInvariant();
             Host = baseUri.IdnHost;
@@ -499,6 +505,13 @@ namespace LiveStreamGateway
             Suffix = suffix;
             AntiCode = antiCode;
             Ratio = ratio;
+            if (flvBaseUri != null && !string.IsNullOrWhiteSpace(flvSuffix))
+            {
+                FlvHost = flvBaseUri.IdnHost;
+                FlvBaseUrl = flvBaseUri.GetLeftPart(UriPartial.Path).TrimEnd('/');
+                FlvSuffix = flvSuffix.TrimStart('.');
+                FlvAntiCode = string.IsNullOrWhiteSpace(flvAntiCode) ? antiCode : flvAntiCode;
+            }
         }
 
         public override string ToString() => $"{CdnType}@{Host}";
@@ -515,14 +528,22 @@ namespace LiveStreamGateway
 
         private readonly long _uid;
         private readonly long _initUuid;
-        private readonly long _sdkSid;
 
         public HuyaExtractor(string? cookies) : base(cookies) 
         { 
             long t13 = GetTimestampUnixMs();
-            _sdkSid = t13;
             _initUuid = (long)((t13 % 10000000000L * 1000) + (1000 * new Random().NextDouble())) % 4294967295L;
-            _uid = new Random().NextInt64(1400000000000L, 1400010000000L);
+            _uid = TryExtractYyuid(_cookies, out long cookieUid)
+                ? cookieUid
+                : new Random().NextInt64(1400000000000L, 1400010000000L);
+        }
+
+        private static bool TryExtractYyuid(string? cookies, out long uid)
+        {
+            uid = 0;
+            if (string.IsNullOrWhiteSpace(cookies)) return false;
+            var match = Regex.Match(cookies, @"(?:^|;\s*)yyuid=(\d+)");
+            return match.Success && long.TryParse(match.Groups[1].Value, out uid) && uid > 0;
         }
 
         public string GetFreshUrl()
@@ -534,8 +555,24 @@ namespace LiveStreamGateway
         public string GetFreshUrl(HuyaLineCandidate candidate)
         {
             ArgumentNullException.ThrowIfNull(candidate);
+            if (!candidate.HasHls && candidate.HasFlv)
+                return GetFreshFlvUrl(candidate);
             string newAntiCode = GetAntiCode(candidate.AntiCode, candidate.StreamName);
             return $"{candidate.BaseUrl}/{candidate.StreamName}.{candidate.Suffix}?{newAntiCode}&ratio={candidate.Ratio}";
+        }
+
+        public string GetFreshFlvUrl()
+        {
+            var selected = System.Threading.Volatile.Read(ref _lines).Selected;
+            return selected == null ? "" : GetFreshFlvUrl(selected);
+        }
+
+        public string GetFreshFlvUrl(HuyaLineCandidate candidate)
+        {
+            ArgumentNullException.ThrowIfNull(candidate);
+            if (!candidate.HasFlv) return "";
+            string newAntiCode = GetAntiCode(candidate.FlvAntiCode ?? candidate.AntiCode, candidate.StreamName);
+            return $"{candidate.FlvBaseUrl}/{candidate.StreamName}.{candidate.FlvSuffix}?{newAntiCode}&ratio={candidate.Ratio}";
         }
 
         public bool TrySelectLine(string key)
@@ -550,6 +587,21 @@ namespace LiveStreamGateway
             }
         }
 
+        private static bool TryParseSafeBaseUri(string rawUrl, out Uri? uri)
+        {
+            if (Uri.TryCreate(rawUrl, UriKind.Absolute, out var parsed) &&
+                (parsed.Scheme == Uri.UriSchemeHttp || parsed.Scheme == Uri.UriSchemeHttps) &&
+                string.IsNullOrEmpty(parsed.UserInfo) &&
+                string.IsNullOrEmpty(parsed.Query) &&
+                string.IsNullOrEmpty(parsed.Fragment))
+            {
+                uri = parsed;
+                return true;
+            }
+            uri = null;
+            return false;
+        }
+
         internal bool InstallCandidates(JsonArray? streamInfoList, string quality)
         {
             string ratio = quality switch { "UHD" => "4000", "HD" => "2000", "SD" => "1000", _ => "" };
@@ -559,17 +611,35 @@ namespace LiveStreamGateway
                 if (item is not JsonObject obj) continue;
                 string ReadString(string key, string fallback = "") =>
                     obj[key] is JsonValue value && value.TryGetValue<string>(out var text) ? text : fallback;
-                var baseUrl = ReadString("sHlsUrl");
                 var streamName = ReadString("sStreamName");
-                var suffix = ReadString("sHlsUrlSuffix", "m3u8").TrimStart('.');
-                if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) ||
-                    (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) ||
-                    !string.IsNullOrEmpty(uri.UserInfo) || !string.IsNullOrEmpty(uri.Query) ||
-                    !string.IsNullOrEmpty(uri.Fragment) || string.IsNullOrWhiteSpace(streamName) ||
-                    streamName.IndexOfAny(['/', '\\', '?', '#', '\r', '\n']) >= 0 ||
-                    !string.Equals(suffix, "m3u8", StringComparison.OrdinalIgnoreCase)) continue;
-                var candidate = new HuyaLineCandidate(ReadString("sCdnType", "UNKNOWN"), uri, streamName,
-                    suffix, ReadString("sHlsAntiCode"), ratio);
+                if (string.IsNullOrWhiteSpace(streamName) ||
+                    streamName.IndexOfAny(['/', '\\', '?', '#', '\r', '\n']) >= 0) continue;
+
+                var hlsBaseUrl = ReadString("sHlsUrl");
+                var hlsSuffix = ReadString("sHlsUrlSuffix", "m3u8").TrimStart('.');
+                bool validHls = TryParseSafeBaseUri(hlsBaseUrl, out var hlsUri) &&
+                    string.Equals(hlsSuffix, "m3u8", StringComparison.OrdinalIgnoreCase);
+
+                var flvBaseUrl = ReadString("sFlvUrl");
+                var flvSuffix = ReadString("sFlvUrlSuffix", "flv").TrimStart('.');
+                bool validFlv = TryParseSafeBaseUri(flvBaseUrl, out var flvUri) &&
+                    string.Equals(flvSuffix, "flv", StringComparison.OrdinalIgnoreCase);
+
+                if (!validHls && !validFlv) continue;
+
+                var primaryUri = validHls ? hlsUri! : flvUri!;
+                var primarySuffix = validHls ? hlsSuffix : flvSuffix;
+                var primaryAntiCode = validHls ? ReadString("sHlsAntiCode") : ReadString("sFlvAntiCode");
+                var candidate = new HuyaLineCandidate(
+                    ReadString("sCdnType", "UNKNOWN"),
+                    primaryUri,
+                    streamName,
+                    primarySuffix,
+                    primaryAntiCode,
+                    ratio,
+                    validFlv ? flvUri : null,
+                    validFlv ? flvSuffix : null,
+                    validFlv ? ReadString("sFlvAntiCode") : null);
                 if (candidates.All(existing => existing.Key != candidate.Key)) candidates.Add(candidate);
             }
             if (candidates.Count == 0) return false;
@@ -577,8 +647,9 @@ namespace LiveStreamGateway
             lock (_lineGate)
             {
                 var previousKey = _lines.Selected?.Key;
+                // 优先选择稳定直连且支持长连接 FLV 的 AL / HS，再回退 HW / TX，避免默认落到易脑裂的 TX HLS。
                 var selected = snapshot.FirstOrDefault(line => line.Key == previousKey)
-                    ?? new[] { "TX", "HW", "AL", "HS" }.Select(cdn => snapshot.FirstOrDefault(line => line.CdnType == cdn))
+                    ?? new[] { "AL", "HS", "HW", "TX" }.Select(cdn => snapshot.FirstOrDefault(line => line.CdnType == cdn))
                         .FirstOrDefault(line => line != null) ?? snapshot[0];
                 System.Threading.Volatile.Write(ref _lines, new LineSnapshot(snapshot, selected));
             }
@@ -603,22 +674,40 @@ namespace LiveStreamGateway
             var query = ParseQueryString(oldAntiCode);
             
             long t13 = GetTimestampUnixMs();
-            long seqId = _uid + _sdkSid;
-            long targetUnixTime = (t13 + 110624) / 1000;
-            string wsTime = targetUnixTime.ToString("x").ToLower();
+            long nowUnix = t13 / 1000;
+            long sdkSid = t13;
+            long seqId = _uid + sdkSid;
+            // 保持与上游一致的较长签名有效期（6~24 小时），避免 HTTP-FLV 长连接或重连时 110 秒即过期。
+            long targetUnixTime = nowUnix + 21600;
+            if (query.TryGetValue("wsTime", out var rawWsTime) &&
+                long.TryParse(rawWsTime, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out long upstreamWsTime) &&
+                upstreamWsTime > targetUnixTime &&
+                upstreamWsTime <= nowUnix + 86400)
+            {
+                targetUnixTime = upstreamWsTime;
+            }
+            string wsTime = targetUnixTime.ToString("x").ToLowerInvariant();
             
-            string fm = query.ContainsKey("fm") ? query["fm"] : "";
+            string fm = query.TryGetValue("fm", out var rawFm) ? rawFm : "";
             string decodedFm = Base64Decode(fm);
             string wsSecretPf = decodedFm.Split('_')[0];
             
-            string ctype = query.ContainsKey("ctype") ? query["ctype"] : "";
-            string fs = query.ContainsKey("fs") ? query["fs"] : "";
+            string ctype = query.TryGetValue("ctype", out var rawCtype) ? rawCtype : "";
+            string fs = query.TryGetValue("fs", out var rawFs) ? rawFs : "";
+            string platformType = query.TryGetValue("t", out var rawT) && !string.IsNullOrWhiteSpace(rawT) ? rawT : "100";
+            // 实测 mp.huya.com 下发的 tars_mp (t=102) 在 HTTP-FLV 上会被服务端精确 120 秒掐断并封禁 403；
+            // 使用同一 fm 密钥前缀升级为 huya_live (t=100) 后，AL/TX/HS 三路 FLV 与 HLS 均可长时连续拉流。
+            if (string.Equals(ctype, "tars_mp", StringComparison.OrdinalIgnoreCase))
+            {
+                ctype = "huya_live";
+                platformType = "100";
+            }
             
-            string wsSecretHash = GetMd5($"{seqId}|{ctype}|100");
+            string wsSecretHash = GetMd5($"{seqId}|{ctype}|{platformType}");
             string wsSecret = $"{wsSecretPf}_{_uid}_{streamName}_{wsSecretHash}_{wsTime}";
             string wsSecretMd5 = GetMd5(wsSecret);
             
-            return $"wsSecret={wsSecretMd5}&wsTime={wsTime}&seqid={seqId}&ctype={ctype}&ver=1&fs={fs}&uuid={_initUuid}&u={_uid}&t=100&sv=2403051612&sdk_sid={_sdkSid}&codec=264";
+            return $"wsSecret={wsSecretMd5}&wsTime={wsTime}&seqid={seqId}&ctype={ctype}&ver=1&fs={fs}&uuid={_initUuid}&u={_uid}&t={platformType}&sv=2403051612&sdk_sid={sdkSid}&codec=264";
         }
 
         public override async Task<string?> GetStreamUrlAsync(string url, string quality)
@@ -747,7 +836,20 @@ namespace LiveStreamGateway
                 "huya" => await VerifyWithRetryAsync(() => VerifyHuyaOnceAsync(cookies)),
                 "douyu" => await VerifyWithRetryAsync(() => VerifyDouyuOnceAsync(cookies)),
                 "bilibili" => await VerifyWithRetryAsync(() => VerifyBilibiliOnceAsync(cookies)),
+                "youtube" => CheckYouTubeCookieFormat(cookies),
                 _ => new PlatformCookieStatus { Platform = platform ?? "", Configured = false, IsValid = false, Message = "未知平台" }
+            };
+        }
+
+        // Public formats are available anonymously. Report only the configuration and format here.
+        private static PlatformCookieStatus CheckYouTubeCookieFormat(string? cookies)
+        {
+            bool configured = !string.IsNullOrWhiteSpace(cookies);
+            bool validFormat = YouTubeExtractor.TryNormalizeCookies(cookies, out _, out string error);
+            return new PlatformCookieStatus
+            {
+                Platform = "youtube", Configured = configured, IsValid = validFormat, LastChecked = DateTime.Now,
+                Message = !configured ? "匿名访问" : validFormat ? "已配置 Cookie，登录态以取流结果为准" : error
             };
         }
 

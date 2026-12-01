@@ -7,14 +7,26 @@ namespace LiveStreamGateway.Tests;
 
 public class HuyaLineProbeTests
 {
+    [Theory]
+    [InlineData("192.168.31.1", false)]
+    [InlineData("::ffff:127.0.0.1", false)]
+    [InlineData("169.254.168.1", false)]
+    [InlineData("100.127.255.255", false)]
+    [InlineData("fd00::1234", false)]
+    [InlineData("2002:7f00:1::", false)]
+    [InlineData("8.8.8.8", true)]
+    [InlineData("2606:4700:4700::1111", true)]
+    public void NumericEdgesAndDnsResolutionsMustBePublic(string value, bool expected) =>
+        Assert.Equal(expected, HuyaLineProbe.IsPublic(IPAddress.Parse(value)));
+
     [Fact]
     public void CandidateSnapshotKeepsAllLinesAndSelectionAcrossSignatureRefresh()
     {
         var extractor = CreateExtractor();
         Assert.Equal(4, extractor.Candidates.Count);
-        Assert.Equal("TX", extractor.SelectedLine?.CdnType);
+        Assert.Equal("AL", extractor.SelectedLine?.CdnType);
         var previousSnapshot = extractor.Candidates;
-        var alternate = extractor.Candidates.Single(line => line.CdnType == "AL");
+        var alternate = extractor.Candidates.Single(line => line.CdnType == "TX");
         Assert.True(extractor.TrySelectLine(alternate.Key));
         Assert.True(extractor.InstallCandidates(CandidateList("changed_signature", "new-stream"), "HD"));
         Assert.Equal(alternate.Key, extractor.SelectedLine?.Key);
@@ -48,11 +60,12 @@ public class HuyaLineProbeTests
     }
 
     [Theory]
-    [InlineData("HW", "HS", "AL", "HW")]
-    [InlineData("HS", "OTHER", "AL", "AL")]
-    [InlineData("OTHER", "HS", "ANOTHER", "HS")]
+    [InlineData("HW", "HS", "AL", "AL")]
+    [InlineData("TX", "HW", "HS", "HS")]
+    [InlineData("TX", "HW", "OTHER", "HW")]
+    [InlineData("OTHER", "TX", "ANOTHER", "TX")]
     [InlineData("OTHER", "FIRST", "ANOTHER", "OTHER")]
-    public void DefaultPriorityIsTxHwAlHsThenFirst(string first, string second, string third, string expected)
+    public void DefaultPriorityIsAlHsHwTxThenFirst(string first, string second, string third, string expected)
     {
         var extractor = new HuyaExtractor(null);
         Assert.True(extractor.InstallCandidates(new JsonArray
@@ -178,8 +191,9 @@ public class HuyaLineProbeTests
 
     [Theory]
     [InlineData("http://127.0.0.1/private.m3u8")]
-    [InlineData("https://al.hls.huya.com/first.m3u8")]
-    [InlineData("https://tx.hls.huya.com:9898/private.m3u8")]
+    [InlineData("http://192.168.1.10/private.m3u8")]
+    [InlineData("https://tx.hls.huya.com/first.m3u8")]
+    [InlineData("https://al.hls.huya.com:9898/private.m3u8")]
     [InlineData("file:///private.m3u8")]
     public async Task MasterCannotSendRequestsToCrossOriginOrUnsafeVariants(string variant)
     {
@@ -188,6 +202,109 @@ public class HuyaLineProbeTests
         var result = await RunAsync(client);
         Assert.Equal("UnsafePlaylistUri", result.Category);
         Assert.Equal(1, requests);
+    }
+
+    [Fact]
+    public async Task PublicIpChildVariantAndItsSegmentsCanBeProbedCleanly()
+    {
+        int mediaManifests = 0, segments = 0;
+        using var client = Client(request =>
+        {
+            if (request.RequestUri!.Host == "al.hls.huya.com")
+                return Text(Master("http://183.216.178.194/tx.hls.huya.com/live/child.m3u8"));
+            Assert.Equal("183.216.178.194", request.RequestUri.Host);
+            if (request.RequestUri.AbsolutePath.EndsWith(".m3u8"))
+                return Text(Playlist(++mediaManifests));
+            segments++;
+            return Bytes(TransportStream());
+        });
+        var result = await RunAsync(client);
+        Assert.True(result.Success, $"{result.Category} ({result.ExceptionType ?? "none"})");
+        Assert.Equal("Healthy", result.Category);
+        Assert.Equal(2, segments);
+    }
+
+    [Fact]
+    public async Task FlvCandidatePreservesUpstreamPlatformTypeAndProbesOverSafeRedirect()
+    {
+        var extractor = new HuyaExtractor(null);
+        Assert.True(extractor.InstallCandidates(new JsonArray
+        {
+            new JsonObject
+            {
+                ["sCdnType"] = "AL",
+                ["sHlsUrl"] = "http://al.hls.huya.com/src",
+                ["sHlsUrlSuffix"] = "m3u8",
+                ["sHlsAntiCode"] = "fm=YWxfMA==&ctype=tars_mp&fs=bgct&t=102",
+                ["sFlvUrl"] = "http://al.flv.huya.com/src",
+                ["sFlvUrlSuffix"] = "flv",
+                ["sFlvAntiCode"] = "fm=YWxfMA==&ctype=tars_mp&fs=bgct&t=102",
+                ["sStreamName"] = "game-stream"
+            }
+        }, "OD"));
+
+        var line = Assert.IsType<HuyaLineCandidate>(extractor.SelectedLine);
+        Assert.True(line.HasFlv);
+        string flvUrl = extractor.GetFreshFlvUrl(line);
+        Assert.Contains("http://al.flv.huya.com/src/game-stream.flv?", flvUrl);
+        // tars_mp (t=102) 会被虎牙 FLV 120 秒掐断，必须自动升级为 huya_live (t=100)。
+        Assert.Contains("&ctype=huya_live&", flvUrl);
+        Assert.Contains("&t=100&", flvUrl);
+
+        // 非 tars_mp（例如 huya_adr）应保留自身 ctype 与 t，并优先采用 Cookie 中的 yyuid。
+        var adrExtractor = new HuyaExtractor("foo=bar; yyuid=987654321; other=1");
+        Assert.True(adrExtractor.InstallCandidates(new JsonArray
+        {
+            new JsonObject
+            {
+                ["sCdnType"] = "AL",
+                ["sFlvUrl"] = "http://al.flv.huya.com/src",
+                ["sFlvUrlSuffix"] = "flv",
+                ["sFlvAntiCode"] = "fm=YWxfMA==&ctype=huya_adr&fs=bgct&t=102",
+                ["sStreamName"] = "game-stream"
+            }
+        }, "OD"));
+        string adrUrl = adrExtractor.GetFreshFlvUrl();
+        Assert.Contains("&ctype=huya_adr&", adrUrl);
+        Assert.Contains("&t=102&", adrUrl);
+        Assert.Contains("&u=987654321&", adrUrl);
+
+        byte[] flvPayload = new byte[128 * 1024];
+        flvPayload[0] = (byte)'F'; flvPayload[1] = (byte)'L'; flvPayload[2] = (byte)'V'; flvPayload[3] = 1;
+        using var client = Client(request =>
+        {
+            if (request.RequestUri!.Host == "al.flv.huya.com")
+                return new HttpResponseMessage(HttpStatusCode.Found)
+                { Headers = { Location = new Uri("http://111.31.37.224/src/game-stream.flv?edge=1") } };
+            Assert.Equal("111.31.37.224", request.RequestUri.Host);
+            return Bytes(flvPayload);
+        });
+        var result = await Probe(client).ProbeAsync(extractor, line, TestContext.Current.CancellationToken);
+        Assert.True(result.Success, $"{result.Category} ({result.ExceptionType ?? "none"})");
+        Assert.Equal("Healthy", result.Category);
+        Assert.Equal(2, result.SampleCount);
+    }
+
+    [Fact]
+    public async Task FlvProbeRejectsPrivateIpRedirect()
+    {
+        var extractor = new HuyaExtractor(null);
+        Assert.True(extractor.InstallCandidates(new JsonArray
+        {
+            new JsonObject
+            {
+                ["sCdnType"] = "AL",
+                ["sFlvUrl"] = "http://al.flv.huya.com/src",
+                ["sFlvUrlSuffix"] = "flv",
+                ["sFlvAntiCode"] = "fm=YWxfMA==&ctype=tars_mp&fs=bgct&t=102",
+                ["sStreamName"] = "game-stream"
+            }
+        }, "OD"));
+        using var client = Client(_ => new HttpResponseMessage(HttpStatusCode.Found)
+        { Headers = { Location = new Uri("http://127.0.0.1/private.flv") } });
+        var result = await Probe(client).ProbeAsync(extractor, extractor.SelectedLine!, TestContext.Current.CancellationToken);
+        Assert.False(result.Success);
+        Assert.Equal("UnsafeRedirect", result.Category);
     }
 
     [Fact]

@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)] [string] $Ffmpeg,
     [Parameter(Mandatory)] [string] $WorkDirectory,
     [string] $Font = 'Microsoft YaHei',
-    [ValidateSet('Avc','Hevc')] [string] $Codec = 'Avc',
+    [ValidateSet('Avc','Hevc','AvcReorder')] [string] $Codec = 'Avc',
     [string] $Destination,
     [ValidateSet('Retry','Waiting')] [string] $Slate = 'Retry'
 )
@@ -12,7 +12,7 @@ $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path -LiteralPath $Ffmpeg).Path
 $work = [IO.Directory]::CreateDirectory($WorkDirectory).FullName
 $name = $Slate.ToLowerInvariant()
-$fileName = if ($Codec -eq 'Hevc') { "$name-hevc.ts" } else { "$name.ts" }
+$fileName = switch ($Codec) { Hevc { "$name-hevc.ts" } AvcReorder { "$name-reorder.ts" } default { "$name.ts" } }
 if (!$Destination) { $Destination = Join-Path $PSScriptRoot "../assets/$fileName" }
 $destinationPath = [IO.Path]::GetFullPath($Destination)
 $events = [Collections.Generic.List[string]]::new()
@@ -60,6 +60,11 @@ try {
         # Disable frame reordering so the audio, picture and program clocks all start together.
         '-c:v', 'libx265', '-profile:v', 'main', '-x265-params',
             "bframes=0:open-gop=0:keyint=1024:min-keyint=1:scenecut=0:repeat-headers=1:pools=2:log-level=error:range=limited:$colorDescription"
+    } elseif ($Codec -eq 'AvcReorder') {
+        # The Huya AVC rendition advertises three reordered pictures. The VUI
+        # adjustment below preserves these real B frames and their decode times.
+        '-c:v', 'libx264', '-profile:v', 'high', '-threads:v', '2', '-bf', '4', '-g', '1024',
+            '-forced-idr', '1', '-x264-params', "b-adapt=0:b-pyramid=normal:scenecut=0:open-gop=0:$colorDescription"
     } else {
         '-c:v', 'libx264', '-profile:v', 'baseline', '-g', '1024', '-keyint_min', '1', '-sc_threshold', '0',
             '-x264-params', $colorDescription
@@ -71,7 +76,8 @@ try {
         '-vf', 'trim=end_frame=1024,ass=retry.ass',
         '-af', 'atrim=end_sample=751616,asetpts=PTS+1024'
     ) + $encoder + @(
-        '-pix_fmt', 'yuv420p', '-preset', 'slow', '-crf', '21',
+        '-pix_fmt', 'yuv420p', '-preset', $(if($Codec -eq 'AvcReorder'){'veryfast'}else{'slow'}),
+        '-crf', $(if($Codec -eq 'AvcReorder'){'16'}else{'21'}),
         '-force_key_frames', 'expr:eq(n,205)+eq(n,410)+eq(n,614)+eq(n,819)',
         '-c:a', 'aac', '-b:a', '64k', '-muxdelay', '0',
         '-muxpreload', '0', '-f', 'segment', '-segment_frames', '205,410,614,819',
@@ -79,6 +85,9 @@ try {
     )
     & $exe @arguments
     if ($LASTEXITCODE -ne 0) { throw "FFmpeg exited with code $LASTEXITCODE." }
+    if ($Codec -eq 'AvcReorder') {
+        & "$PSScriptRoot/Set-SlateReorder.ps1" -Ffmpeg $exe -Directory $work
+    }
     for ($phase = 0; $phase -lt 5; $phase++) {
         $outPath = if ($phase -eq 0) { $destinationPath } else {
             [IO.Path]::Combine([IO.Path]::GetDirectoryName($destinationPath),

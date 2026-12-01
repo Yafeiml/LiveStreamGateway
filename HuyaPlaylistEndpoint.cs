@@ -41,24 +41,69 @@ internal static class HuyaPlaylistEndpoint
                 (DateTime.UtcNow - cached.FetchedAt).TotalSeconds < Globals.HUYA_M3U8_CACHE_TTL_SECONDS)
             {
                 trace.UsedFreshCache(DateTime.UtcNow - cached.FetchedAt);
-                return Results.Content(cached.Content, "application/vnd.apple.mpegurl");
+                return Results.Content(HuyaPlaylistHistory.CachedContent(cached, DateTime.UtcNow), "application/vnd.apple.mpegurl");
             }
 
-            var (m3u8Content, playlistUri) = await trace.FetchAsync(
-                upstream, new Uri(freshUrl), null, ctx.RequestAborted);
+            string m3u8Content = "";
+            Uri playlistUri = new(freshUrl), masterUri = playlistUri;
+            Uri? pinnedChildUri = null;
+            DateTime pinnedAtUtc = DateTime.MinValue;
 
-            // 若是 Master Playlist，透明地拉取子播放列表
-            if (m3u8Content.Contains("#EXT-X-STREAM-INF"))
+            // 钉住当前已解析的边缘子清单（最多 20 分钟），避免每次刷新重打 TX 主调度引发双边缘序号脑裂；
+            // 边缘报错、返回非法清单或过期时立即回退主调度重新解析。
+            bool usedPinned = false;
+            if (cached?.PinnedChildUri is { } existingPin &&
+                string.Equals(cached.PinnedLineKey, selected?.Key, StringComparison.Ordinal) &&
+                (DateTime.UtcNow - cached.PinnedAtUtc).TotalMinutes < 20)
             {
-                string? subPlaylistReference = FindFirstHlsVariantReference(m3u8Content);
-                if (string.IsNullOrWhiteSpace(subPlaylistReference) ||
-                    !TryResolveHttpUri(playlistUri, subPlaylistReference, out var subPlaylistUri))
+                try
                 {
-                    return HuyaProxyFailure(channelId, trace, invalidPlaylist: true);
+                    (m3u8Content, playlistUri) = await trace.FetchAsync(upstream, existingPin, masterUri, ctx.RequestAborted);
+                    if (m3u8Content.Contains("#EXTM3U", StringComparison.Ordinal) &&
+                        !m3u8Content.Contains("#EXT-X-STREAM-INF", StringComparison.Ordinal))
+                    {
+                        pinnedChildUri = existingPin;
+                        pinnedAtUtc = cached.PinnedAtUtc;
+                        usedPinned = true;
+                    }
                 }
+                catch (Exception) when (!ctx.RequestAborted.IsCancellationRequested)
+                {
+                    // 回退主调度清单前重置本次追踪，保留干净的故障上下文。
+                    trace = new HuyaPlaylistDiagnostics();
+                    trace.LockAcquired();
+                    trace.SetLine(selected?.CdnType);
+                }
+            }
 
-                (m3u8Content, playlistUri) = await trace.FetchAsync(
-                    upstream, subPlaylistUri!, playlistUri, ctx.RequestAborted);
+            if (!usedPinned)
+            {
+                while (true)
+                {
+                    (m3u8Content, playlistUri) = await trace.FetchAsync(upstream, masterUri, null, ctx.RequestAborted);
+                    if (!m3u8Content.Contains("#EXT-X-STREAM-INF")) break;
+                    string? subPlaylistReference = FindFirstHlsVariantReference(m3u8Content);
+                    if (string.IsNullOrWhiteSpace(subPlaylistReference) ||
+                        !TryResolveHttpUri(playlistUri, subPlaylistReference, out var subPlaylistUri))
+                    {
+                        return HuyaProxyFailure(channelId, trace, invalidPlaylist: true);
+                    }
+
+                    try
+                    {
+                        (m3u8Content, playlistUri) = await trace.FetchAsync(
+                            upstream, subPlaylistUri!, playlistUri, ctx.RequestAborted);
+                        pinnedChildUri = subPlaylistUri;
+                        pinnedAtUtc = DateTime.UtcNow;
+                        break;
+                    }
+                    catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+                    {
+                        // A Huya master may still be live after its selected variant URL disappears.
+                        if (ctx.RequestAborted.IsCancellationRequested || !trace.TryRetryMissingVariant(cached?.FetchedAt, upstream.Timeout))
+                            throw;
+                    }
+                }
             }
 
             if (!m3u8Content.Contains("#EXTM3U", StringComparison.Ordinal))
@@ -69,16 +114,55 @@ internal static class HuyaPlaylistEndpoint
             var currentSnapshot = HlsPlaylistContinuity.Parse(m3u8Content, playlistUri);
             HlsContinuityAssessment continuity = HlsPlaylistContinuity.Compare(cached?.Snapshot, currentSnapshot);
             string finalContent = RewriteHlsPlaylistUris(m3u8Content, playlistUri);
+            DateTime fetchedAt = DateTime.UtcNow;
+            HuyaPlaylistWindow? window = null;
+            if (cached?.Snapshot?.MediaSequence != null && cached.Snapshot.SegmentIdentities.Count > 0 &&
+                currentSnapshot.MediaSequence is long rawBase && currentSnapshot.SegmentIdentities.Count > 0)
+            {
+                window = HuyaPlaylistWindow.Select(cached, currentSnapshot, m3u8Content, fetchedAt - cached.FetchedAt);
+                if (window == null)
+                {
+                    // A single stale or contradictory CDN response cannot replace the accepted window.
+                    // Keep its original expiry. If the clock really reset, a fresh session can adopt it.
+                    if (trace.HoldWindow(cached.FetchedAt, fetchedAt))
+                        return Results.Content(HuyaPlaylistHistory.CachedContent(cached, fetchedAt), "application/vnd.apple.mpegurl");
+                    if (!cached.RejectedWindowReported)
+                    {
+                        cached.RejectedWindowReported = true;
+                        cached.FaultPreviousRawContent = cached.RawContent;
+                        cached.FaultPreviousContent = cached.Content;
+                        cached.FaultRawContent = m3u8Content;
+                        cached.FaultContent = finalContent;
+                        Globals.StreamManager?.ReportHuyaContinuitySignal(channelId, new HlsContinuityAssessment
+                        {
+                            Category = "sequence-regression", RequiresImmediateRecovery = true,
+                            Detail = "no compatible Huya playlist window within the stale-cache limit"
+                        });
+                    }
+                    return Results.StatusCode(StatusCodes.Status502BadGateway);
+                }
+                finalContent = window.Apply(finalContent, rawBase);
+                if (window.Rebased) continuity = HlsContinuityAssessment.Continuous;
+            }
 
-            // 有跳段时补上解码边界并观察输出是否恢复；正常 last+1 前移无需标记，序号回退仍立即自愈。
+            // Real gaps keep their decoder boundary and existing output-progress monitoring.
             if (continuity.RequiresDiscontinuity && !currentSnapshot.HasLeadingDiscontinuity)
                 finalContent = HlsPlaylistContinuity.InsertLeadingDiscontinuity(finalContent);
 
-            DateTime fetchedAt = DateTime.UtcNow;
+            HuyaPlaylistHistory? history = null;
+            int retained = 0;
+            if (cached != null && window != null)
+                finalContent = HuyaPlaylistHistory.Apply(cached, window.Rebased, finalContent, fetchedAt, out history, out retained);
             DateTime previousLog = cached?.LastPlaylistLogUtc ?? DateTime.MinValue;
             trace.Succeeded(previousLog, fetchedAt);
+            if (window?.Rebased == true) trace.Rebased(window.ConfirmedForward, retained);
             var newCacheEntry = new M3u8CacheEntry
             {
+                HuyaWindow = window,
+                HuyaHistory = history,
+                PinnedChildUri = pinnedChildUri,
+                PinnedLineKey = pinnedChildUri != null ? selected?.Key : null,
+                PinnedAtUtc = pinnedAtUtc,
                 Content = finalContent,
                 RawContent = m3u8Content,
                 PlaylistUri = playlistUri.GetLeftPart(UriPartial.Path),
@@ -210,8 +294,9 @@ internal static class HuyaPlaylistEndpoint
     private static IResult HuyaProxyFailure(string channelId, HuyaPlaylistDiagnostics trace, bool invalidPlaylist = false)
     {
         Globals.M3u8Cache.TryGetValue(channelId, out var cached);
-        if (trace.UseCachedOnFailure(cached?.FetchedAt, DateTime.UtcNow, invalidPlaylist))
-            return Results.Content(cached!.Content, "application/vnd.apple.mpegurl");
+        var now = DateTime.UtcNow;
+        if (trace.UseCachedOnFailure(cached?.FetchedAt, now, invalidPlaylist))
+            return Results.Content(HuyaPlaylistHistory.CachedContent(cached!, now), "application/vnd.apple.mpegurl");
         return Results.StatusCode(StatusCodes.Status502BadGateway);
     }
 }

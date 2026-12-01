@@ -5,18 +5,25 @@ public partial class StreamManagerService
 {
     private sealed record FinishedPlayback(PlaybackTimeline Timeline, DateTimeOffset Until);
 
-    private sealed class ChannelPlayback
+    private sealed class ChannelPlayback(string checkpointPath)
     {
-        internal PlaybackTimeline Current = new();
+        internal PlaybackTimeline Current = new(checkpointPath: checkpointPath);
         internal readonly List<FinishedPlayback> Finished = [];
         internal void Prune(DateTimeOffset now) => Finished.RemoveAll(p => p.Until <= now);
     }
 
     private readonly ConcurrentDictionary<string, ChannelPlayback> _playback = new(StringComparer.Ordinal);
 
+    private static string TimelineCheckpointPath(string channelId) =>
+        Path.Combine(Globals.HLS_FULL_PATH, channelId, "timeline-clock.json");
+
     internal string? ReadPlaybackManifest(string channelId, bool confirmedOffline = false, bool sourceError = false)
     {
-        var channel = _playback.GetOrAdd(channelId, _ => new());
+        var config = GetEnabledChannel(channelId);
+        // Jellyfin probes the AVC waiting slate before it sees the live stream's reordered frames.
+        bool useReorderedAvcSlate = string.Equals(config?.Platform, "huya", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(config?.Platform, "youtube", StringComparison.OrdinalIgnoreCase);
+        var channel = _playback.GetOrAdd(channelId, id => new(TimelineCheckpointPath(id)));
         lock (channel)
         {
             var now = DateTimeOffset.UtcNow;
@@ -27,6 +34,7 @@ public partial class StreamManagerService
             if (!channel.Current.HasRecentViewer(now)) session?.Compatibility.Release();
             return channel.Current.Render(directory, sessionId, now, PlaybackSegmentValidation.CanResume,
                 confirmedOffline: confirmedOffline, sourceError: sourceError,
+                useReorderedAvcSlate: useReorderedAvcSlate,
                 selectCompatibleSession: (input, target, shortenGops) => session?.Compatibility.Select(FFMPEG_EXE_PATH,
                     directory, session.SessionId, input, target, shortenGops, now, details => LogLifecycle(channelId, "waiting-codec", details)));
         }
@@ -42,7 +50,19 @@ public partial class StreamManagerService
             if (!channel.Current.HasStarted) return;
             if (channel.Current.Finish(now) != null)
                 channel.Finished.Add(new(channel.Current, now.AddSeconds(Globals.HLS_SEGMENT_RETENTION_SECONDS)));
-            channel.Current = new(channel.Current.LastLiveCodec);
+            channel.Current = new(channel.Current.LastLiveCodec, TimelineCheckpointPath(channelId));
+        }
+    }
+
+    private string? ReadEndedPlayback(string channelId)
+    {
+        if (!_playback.TryGetValue(channelId, out var channel)) return null;
+        lock (channel)
+        {
+            EndPlayback(channelId);
+            var now = DateTimeOffset.UtcNow;
+            channel.Prune(now);
+            return channel.Finished.LastOrDefault()?.Timeline.Finish(now);
         }
     }
 
@@ -79,6 +99,14 @@ public partial class StreamManagerService
             foreach (var finished in channel.Finished)
                 if (finished.Timeline.TryGetSegment(publicName, now, out sourceName, out offset)) return true;
             return false;
+        }
+    }
+
+    private void FlushPlaybackCheckpoints()
+    {
+        foreach (var channel in _playback.Values)
+        {
+            lock (channel) channel.Current.FlushCheckpoint();
         }
     }
 

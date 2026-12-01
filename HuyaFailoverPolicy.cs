@@ -6,6 +6,9 @@
 internal sealed class HuyaChannelLineState
 {
     internal const int FailureWindowSeconds = 30;
+    private const int FinalLossWindowSeconds = 60;
+    private const int MinimumFinalLossSpanSeconds = 10;
+    private const int MinimumFinalLossSegments = 4;
     // Keep confirmed loss long enough for stall detection, a manager tick and a probe batch.
     internal const int ConfirmedLossLifetimeSeconds = 70;
     internal const int AnonymousBurstGapSeconds = 10;
@@ -18,9 +21,12 @@ internal sealed class HuyaChannelLineState
     private const int MaximumRememberedSegments = 256;
     private const int MaximumRememberedLines = 64;
     private readonly List<TransportFailure> _failures = [];
+    // A retried open and an abandoned segment have different evidentiary strength.
+    private readonly List<TransportFailure> _finalLosses = [];
     private readonly Queue<DateTime> _expiredSkipReports = new();
     private DateTime? _lastConfirmedLossAtUtc;
     private HlsOutputProgress? _lastOutputAdvance;
+    private bool _confirmedOutputStall;
     private readonly HashSet<string> _seenSegments = new(StringComparer.Ordinal);
     private readonly Queue<string> _seenSegmentOrder = new();
     private readonly Dictionary<string, DateTime> _isolatedLines = new(StringComparer.Ordinal);
@@ -159,6 +165,17 @@ internal sealed class HuyaChannelLineState
             _seenSegments.Remove(_seenSegmentOrder.Dequeue());
         _failures.Add(new TransportFailure(identity, evidenceAtUtc));
         if (_failures.Count > MaximumRememberedSegments) _failures.RemoveAt(0);
+        if (!string.IsNullOrWhiteSpace(segmentIdentity))
+        {
+            // An HLS reader can report a 404 for each missing sequence without ever
+            // emitting "expired from playlists". Only count actual distinct identities.
+            var cutoff = now.AddSeconds(-FailureWindowSeconds);
+            if (_lastOutputAdvance?.WrittenAtUtc.AddSeconds(-MediaRecoveryPolicy.StableOutputSeconds) is { } quiet && quiet > cutoff)
+                cutoff = quiet;
+            if (evidenceAtUtc >= cutoff && _failures.Any(f => f.Identity != identity &&
+                f.Identity.StartsWith("segment:", StringComparison.Ordinal) && f.OccurredAtUtc >= cutoff))
+                ConfirmLoss(evidenceAtUtc);
+        }
         return !upgradedAnonymous;
     }
 
@@ -166,6 +183,34 @@ internal sealed class HuyaChannelLineState
     {
         PruneFailures(now);
         return _failures.Count;
+    }
+
+    internal void RecordFinalSegmentLoss(string sessionId, long generation, string? identity,
+        DateTime occurredAtUtc, DateTime now)
+    {
+        if (!IsCurrent(sessionId, generation) || string.IsNullOrWhiteSpace(identity) ||
+            occurredAtUtc < _sessionStartedAtUtc || occurredAtUtc > now ||
+            occurredAtUtc < now.AddSeconds(-FinalLossWindowSeconds) ||
+            _finalLosses.Any(item => item.Identity == identity)) return;
+        _finalLosses.Add(new(identity, occurredAtUtc));
+        if (_finalLosses.Count > MaximumRememberedSegments) _finalLosses.RemoveAt(0);
+    }
+
+    internal bool HasSustainedFinalLoss(string sessionId, long generation, DateTime now)
+    {
+        if (!IsCurrent(sessionId, generation) || _finalLosses.Count < MinimumFinalLossSegments) return false;
+        DateTime earliest = DateTime.MaxValue, latest = DateTime.MinValue;
+        int count = 0;
+        DateTime cutoff = now.AddSeconds(-FinalLossWindowSeconds);
+        foreach (var loss in _finalLosses)
+        {
+            if (loss.OccurredAtUtc < cutoff || loss.OccurredAtUtc > now) continue;
+            if (loss.OccurredAtUtc < earliest) earliest = loss.OccurredAtUtc;
+            if (loss.OccurredAtUtc > latest) latest = loss.OccurredAtUtc;
+            count++;
+        }
+        return count >= MinimumFinalLossSegments && latest - earliest >= TimeSpan.FromSeconds(MinimumFinalLossSpanSeconds) &&
+            latest >= now.AddSeconds(-MediaRecoveryPolicy.StableOutputSeconds);
     }
 
     internal void RecordExpiredSegmentSkip(string sessionId, long generation, DateTime occurredAtUtc, DateTime now)
@@ -187,6 +232,12 @@ internal sealed class HuyaChannelLineState
             occurredAtUtc - _expiredSkipReports.Last() < TimeSpan.FromSeconds(1)) return;
         _expiredSkipReports.Enqueue(occurredAtUtc);
         if (occurredAtUtc - _expiredSkipReports.Peek() >= TimeSpan.FromSeconds(MediaRecoveryPolicy.SustainedFaultSeconds))
+            ConfirmLoss(occurredAtUtc);
+    }
+
+    private void ConfirmLoss(DateTime occurredAtUtc)
+    {
+        if (_lastConfirmedLossAtUtc == null || occurredAtUtc > _lastConfirmedLossAtUtc)
             _lastConfirmedLossAtUtc = occurredAtUtc;
     }
 
@@ -202,7 +253,10 @@ internal sealed class HuyaChannelLineState
             (output.LastSequence < previous.LastSequence || output.WrittenAtUtc < previous.WrittenAtUtc)) return false;
 
         if (_lastOutputAdvance == null || output.LastSequence > _lastOutputAdvance.LastSequence)
+        {
+            _confirmedOutputStall = false;
             _lastOutputAdvance = output;
+        }
 
         // Rewriting a playlist with the same tail does not mean new media arrived.
         // Once the channel genuinely produces media well beyond the loss reports,
@@ -212,8 +266,12 @@ internal sealed class HuyaChannelLineState
             _lastConfirmedLossAtUtc = null;
         while (_expiredSkipReports.TryPeek(out var report) && report <= quietCutoff)
             _expiredSkipReports.Dequeue();
-        return HasSustainedSegmentLoss(sessionId, generation, now) &&
-            now - _lastOutputAdvance.WrittenAtUtc >= TimeSpan.FromSeconds(MediaRecoveryPolicy.FreshOutputSeconds);
+        if (now - _lastOutputAdvance.WrittenAtUtc < TimeSpan.FromSeconds(MediaRecoveryPolicy.FreshOutputSeconds))
+            return false;
+        // A frozen tail cannot emit new loss reports indefinitely. Recheck the
+        // same tail across probe/recovery cooldowns until a new segment arrives.
+        _confirmedOutputStall |= HasSustainedSegmentLoss(sessionId, generation, now);
+        return _confirmedOutputStall;
     }
 
     internal bool CanProbe(string sessionId, long generation, DateTime now, bool outputStale, bool continuingProbe = false)
@@ -295,7 +353,9 @@ internal sealed class HuyaChannelLineState
         _expiredSkipReports.Clear();
         _lastConfirmedLossAtUtc = null;
         _lastOutputAdvance = null;
+        _confirmedOutputStall = false;
         _failures.Clear();
+        _finalLosses.Clear();
         _seenSegments.Clear();
         _seenSegmentOrder.Clear();
         LastTransportFailureAt = null;

@@ -17,6 +17,8 @@ internal static class RetryMedia
     private static readonly Cycle Hevc = ReadCycle("retry-hevc");
     private static readonly Cycle WaitingAvc = ReadCycle("waiting");
     private static readonly Cycle WaitingHevc = ReadCycle("waiting-hevc");
+    private static readonly Lazy<Cycle> ReorderedAvc = new(() => ReadCycle("retry-reorder"));
+    private static readonly Lazy<Cycle> ReorderedWaitingAvc = new(() => ReadCycle("waiting-reorder"));
 
     internal static int GetDurationTicks90k(long slot)
     {
@@ -39,10 +41,20 @@ internal static class RetryMedia
 
     internal static byte[] GetSegment(long slot, bool hevc) => GetSegment(slot, hevc, waiting: false);
 
-    internal static byte[] GetSegment(long slot, bool hevc, bool waiting)
+    internal static byte[] GetSegment(long slot, bool hevc, bool waiting) => GetSegment(slot, hevc, waiting, reorder: false);
+
+    internal static byte[] GetSegment(long slot, bool hevc, bool waiting, bool reorder)
     {
         int phase = Phase(slot);
-        var cycle = waiting ? (hevc ? WaitingHevc : WaitingAvc) : (hevc ? Hevc : Avc);
+        var cycle = (hevc, waiting, reorder) switch
+        {
+            (true, true, _) => WaitingHevc,
+            (true, false, _) => Hevc,
+            (false, true, true) => ReorderedWaitingAvc.Value,
+            (false, false, true) => ReorderedAvc.Value,
+            (false, true, false) => WaitingAvc,
+            _ => Avc
+        };
         byte[] result = (byte[])cycle.Parts[phase].Clone();
         int completedCycles = (int)((slot / PhaseCount) & 15);
         for (int i = 0; i < result.Length; i += PacketLength)

@@ -1,9 +1,12 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using LiveStreamGateway;
 
 /// <summary>The playlist seen by viewers. The recovery manager continues to read FFmpeg's own playlist.</summary>
-internal sealed class PlaybackTimeline(PlaybackVideoCodec lastLiveCodec = PlaybackVideoCodec.Unknown)
+internal sealed class PlaybackTimeline(
+    PlaybackVideoCodec lastLiveCodec = PlaybackVideoCodec.Unknown,
+    string? checkpointPath = null)
 {
     private const int WindowSegments = 15;
     private const int MinimumTargetSeconds = 8;
@@ -12,27 +15,42 @@ internal sealed class PlaybackTimeline(PlaybackVideoCodec lastLiveCodec = Playba
     private const int WaitingStartupSegments = 8;
     private const long ClockWrap = 1L << 33;
     private const long ClockMask = ClockWrap - 1;
+    // 从低位 1 秒起步，远离 2^33 (~26.51h) 回绕悬崖，避免冷启动不久就触发 33-bit 回绕撕裂。
+    internal const long InitialWaitingClock = 90_000;
+    private const long MaxSafeCheckpointClock = ClockWrap - 3600L * 90_000;
     private static readonly TimeSpan ViewerTimeout = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan CheckpointWriteInterval = TimeSpan.FromSeconds(3);
     private readonly object _gate = new();
+    private readonly string? _checkpointPath = checkpointPath;
     private readonly List<Segment> _window = [];
     private readonly Dictionary<string, Retained> _retained = new(StringComparer.Ordinal);
     private readonly Dictionary<string, bool> _recoveryChecks = new(StringComparer.Ordinal);
     private long _firstSequence, _removedDiscontinuities, _lastRealSequence = -1, _lastSlot = -1;
     private string? _realSession;
-    private DateTimeOffset _lastRequest, _lastRealAdvance, _nextRetryAt, _endTime;
+    private DateTimeOffset _lastRequest, _lastRealAdvance, _nextRetryAt, _endTime, _lastCheckpointSaved;
     private int _targetDuration;
     private long? _nextClock;
+    private long? _nextAudioClock;
     private long _realOffset;
     private PlaybackVideoCodec _videoCodec;
     private PlaybackVideoCodec _waitingCodec, _nativeCodec;
     private string? _nativeSegment;
     private bool _shortenGops;
+    private bool _useReorderedAvcSlate;
+    private bool _checkpointChecked;
     private int _codecReadAttempts;
     private TimeSpan _stallGrace = TimeSpan.FromSeconds(10);
     private enum Picture { Live, Retry, Waiting }
     private Picture _picture;
     private bool _finished;
     internal PlaybackVideoCodec LastLiveCodec { get; private set; } = lastLiveCodec;
+
+    private sealed record TimelineCheckpoint(
+        DateTimeOffset SavedAtUtc,
+        long NextVideoClock,
+        long? NextAudioClock,
+        long NextSequence,
+        PlaybackVideoCodec LastLiveCodec);
 
     private sealed record Segment(string File, double Duration, bool Discontinuity, DateTimeOffset ProgramTime, Picture Picture, long Offset)
     {
@@ -49,10 +67,16 @@ internal sealed class PlaybackTimeline(PlaybackVideoCodec lastLiveCodec = Playba
         lock (_gate) return !_finished && _window.Count > 0 && now - _lastRequest < ViewerTimeout;
     }
 
+    internal bool IsShowingSlate(DateTimeOffset now)
+    {
+        lock (_gate) return _picture != Picture.Live && !_finished && now - _lastRequest < ViewerTimeout;
+    }
+
     internal string? Render(string channelDirectory, string? sourceSessionId, DateTimeOffset now, Func<string, bool> isDecodable,
         Func<string, PlaybackVideoCodec>? getCodec = null, Func<string, long?>? readVideoClock = null,
         bool confirmedOffline = false, bool sourceError = false,
-        Func<PlaybackVideoCodec, PlaybackVideoCodec, bool, string?>? selectCompatibleSession = null)
+        Func<PlaybackVideoCodec, PlaybackVideoCodec, bool, string?>? selectCompatibleSession = null,
+        bool useReorderedAvcSlate = false)
     {
         lock (_gate)
         {
@@ -61,6 +85,12 @@ internal sealed class PlaybackTimeline(PlaybackVideoCodec lastLiveCodec = Playba
             if (now < _lastRequest) return _window.Count == 0 ? null : Playlist();
             PruneRetained(now);
             if (_window.Count > 0 && now - _lastRequest >= ViewerTimeout) ResetIdle(now);
+            if (_window.Count == 0 && !_checkpointChecked)
+            {
+                _checkpointChecked = true;
+                TryRestoreCheckpoint(now);
+            }
+            _useReorderedAvcSlate = useReorderedAvcSlate;
 
             getCodec ??= PlaybackSegmentValidation.GetVideoCodec;
             bool noNativeSession = sourceSessionId == null;
@@ -69,7 +99,7 @@ internal sealed class PlaybackTimeline(PlaybackVideoCodec lastLiveCodec = Playba
                 source = SelectWaitingSource(source, ref sourceSessionId, channelDirectory, getCodec, selectCompatibleSession);
             if (source != null && now - source.Written <= Grace(source.TargetDuration))
                 AppendReal(source, sourceSessionId!, channelDirectory, isDecodable, getCodec,
-                    readVideoClock ?? ReadClock, now);
+                    readVideoClock, now);
             if (confirmedOffline && noNativeSession && _picture != Picture.Waiting)
             {
                 BeginWaiting(now);
@@ -86,6 +116,7 @@ internal sealed class PlaybackTimeline(PlaybackVideoCodec lastLiveCodec = Playba
             }
             if (_picture != Picture.Live) AppendSlateUntil(now);
             _lastRequest = now;
+            SaveCheckpointIfDue(now);
             return Playlist();
         }
     }
@@ -100,6 +131,7 @@ internal sealed class PlaybackTimeline(PlaybackVideoCodec lastLiveCodec = Playba
                 _endTime = now;
             }
             _finished = true;
+            DeleteCheckpoint();
             return _window.Count == 0 ? null : Playlist();
         }
     }
@@ -152,12 +184,14 @@ internal sealed class PlaybackTimeline(PlaybackVideoCodec lastLiveCodec = Playba
         _realSession = null;
         _lastRealSequence = -1;
         _nextClock = null;
+        _nextAudioClock = null;
         _realOffset = 0;
         _waitingCodec = _nativeCodec = PlaybackVideoCodec.Unknown;
         _nativeSegment = null;
         _shortenGops = false;
         _picture = Picture.Live;
         _targetDuration = 0;
+        DeleteCheckpoint();
     }
 
     private static TimeSpan Grace(int targetDuration) => TimeSpan.FromSeconds(Math.Clamp(targetDuration * 2d + 1, 9, 25));
@@ -165,6 +199,77 @@ internal sealed class PlaybackTimeline(PlaybackVideoCodec lastLiveCodec = Playba
     private bool CanInsertRetry => _nextClock.HasValue && _videoCodec is PlaybackVideoCodec.Avc or PlaybackVideoCodec.Hevc;
 
     private static long? ReadClock(string file) => TimedTransportStream.TryReadVideoClock(file, out long ticks) ? ticks : null;
+
+    private static SegmentClockBounds? ReadClockBounds(string file) =>
+        TimedTransportStream.TryReadClockBounds(file, out var bounds) ? bounds : null;
+
+    private void TryRestoreCheckpoint(DateTimeOffset now)
+    {
+        if (string.IsNullOrEmpty(_checkpointPath)) return;
+        try
+        {
+            if (!File.Exists(_checkpointPath)) return;
+            var saved = JsonSerializer.Deserialize<TimelineCheckpoint>(File.ReadAllText(_checkpointPath, Encoding.UTF8));
+            if (saved == null) return;
+            var age = now - saved.SavedAtUtc;
+            if (age <= TimeSpan.Zero || age >= ViewerTimeout ||
+                saved.NextVideoClock < 0 || saved.NextVideoClock >= MaxSafeCheckpointClock)
+            {
+                DeleteCheckpoint();
+                return;
+            }
+            // 仅在 2 分钟内确有活跃观看端时延续时钟，避免跨网关重启回退到 1.4s 触发 Jellyfin +26.5h 回绕。
+            long elapsedTicks = Math.Clamp((long)Math.Round(age.TotalSeconds * 90_000), 90_000, 120L * 90_000);
+            _nextClock = (saved.NextVideoClock + elapsedTicks) & ClockMask;
+            _nextAudioClock = saved.NextAudioClock.HasValue
+                ? (saved.NextAudioClock.Value + elapsedTicks) & ClockMask
+                : _nextClock;
+            if (saved.NextSequence > _firstSequence) _firstSequence = saved.NextSequence;
+            if (LastLiveCodec == PlaybackVideoCodec.Unknown &&
+                saved.LastLiveCodec is PlaybackVideoCodec.Avc or PlaybackVideoCodec.Hevc)
+                LastLiveCodec = saved.LastLiveCodec;
+        }
+        catch { }
+    }
+
+    internal void FlushCheckpoint()
+    {
+        lock (_gate)
+        {
+            if (string.IsNullOrEmpty(_checkpointPath) || !_nextClock.HasValue || _window.Count == 0 || _finished) return;
+            _lastCheckpointSaved = DateTimeOffset.MinValue;
+            SaveCheckpointIfDue(_lastRequest == default ? DateTimeOffset.UtcNow : _lastRequest);
+        }
+    }
+
+    private void SaveCheckpointIfDue(DateTimeOffset now)
+    {
+        if (string.IsNullOrEmpty(_checkpointPath) || !_nextClock.HasValue || _window.Count == 0) return;
+        if (now - _lastCheckpointSaved < CheckpointWriteInterval) return;
+        try
+        {
+            string? dir = Path.GetDirectoryName(_checkpointPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            var snapshot = new TimelineCheckpoint(
+                now,
+                _nextClock.Value,
+                _nextAudioClock,
+                _firstSequence + _window.Count,
+                LastLiveCodec);
+            string tmp = _checkpointPath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(snapshot), Encoding.UTF8);
+            File.Move(tmp, _checkpointPath, overwrite: true);
+            _lastCheckpointSaved = now;
+        }
+        catch { }
+    }
+
+    private void DeleteCheckpoint()
+    {
+        if (string.IsNullOrEmpty(_checkpointPath)) return;
+        try { if (File.Exists(_checkpointPath)) File.Delete(_checkpointPath); }
+        catch { }
+    }
 
     private Source? SelectWaitingSource(Source source, ref string? sessionId, string directory, Func<string, PlaybackVideoCodec> getCodec,
         Func<PlaybackVideoCodec, PlaybackVideoCodec, bool, string?>? selectCompatibleSession)
@@ -201,13 +306,14 @@ internal sealed class PlaybackTimeline(PlaybackVideoCodec lastLiveCodec = Playba
     }
 
     private void AppendReal(Source source, string session, string directory, Func<string, bool> isDecodable,
-        Func<string, PlaybackVideoCodec> getCodec, Func<string, long?> readClock, DateTimeOffset now)
+        Func<string, PlaybackVideoCodec> getCodec, Func<string, long?>? customReadClock, DateTimeOffset now)
     {
         var tail = source.Segments[^1];
         bool sameSession = session == _realSession;
         if (sameSession && tail.Sequence <= _lastRealSequence) return;
         bool initial = _window.Count == 0;
         bool recovering = !initial && (_picture != Picture.Live || !sameSession);
+        SegmentClockBounds? recoveryBounds = null;
         long? recoveryClock = null;
         if (recovering && CanInsertRetry)
         {
@@ -216,7 +322,13 @@ internal sealed class PlaybackTimeline(PlaybackVideoCodec lastLiveCodec = Playba
             if ((sameSession && previous.Sequence <= _lastRealSequence) || tail.Discontinuity) return;
             if (!Verify(previous.File, directory, isDecodable) || !Verify(tail.File, directory, isDecodable)) return;
             string firstPath = Path.Combine(directory, previous.File);
-            recoveryClock = readClock(firstPath);
+            if (customReadClock != null)
+                recoveryClock = customReadClock(firstPath);
+            else
+            {
+                recoveryBounds = ReadClockBounds(firstPath);
+                recoveryClock = recoveryBounds?.FirstVideoDts ?? ReadClock(firstPath);
+            }
             if (recoveryClock == null && getCodec(firstPath) is PlaybackVideoCodec.Avc or PlaybackVideoCodec.Hevc) return;
         }
 
@@ -236,10 +348,22 @@ internal sealed class PlaybackTimeline(PlaybackVideoCodec lastLiveCodec = Playba
             bool boundary = s.Discontinuity || (first && (recovering || (!initial && s.Sequence != _lastRealSequence + 1)));
             DateTimeOffset start = s.ProgramTime ?? source.Written.AddSeconds(-source.Segments
                 .Where(item => item.Sequence >= s.Sequence).Sum(item => item.Duration));
-            long? rawClock = first && recoveryClock.HasValue ? recoveryClock : readClock(Path.Combine(directory, s.File));
+            string fullPath = Path.Combine(directory, s.File);
+            SegmentClockBounds? bounds = null;
+            long? rawClock;
+            if (customReadClock != null)
+            {
+                rawClock = first && recoveryClock.HasValue ? recoveryClock : customReadClock(fullPath);
+            }
+            else
+            {
+                bounds = first && recoveryBounds.HasValue ? recoveryBounds : ReadClockBounds(fullPath);
+                rawClock = bounds?.FirstVideoDts ?? (first && recoveryClock.HasValue ? recoveryClock : ReadClock(fullPath));
+            }
             if (first && recovering && rawClock == null)
             {
                 _nextClock = null;
+                _nextAudioClock = null;
                 _realOffset = 0;
             }
             long? mappedClock = rawClock.HasValue ? (rawClock.Value + _realOffset) & ClockMask : null;
@@ -247,15 +371,45 @@ internal sealed class PlaybackTimeline(PlaybackVideoCodec lastLiveCodec = Playba
             {
                 // Some upstreams reset timestamps without a discontinuity tag. Compare modulo
                 // 2^33 so a natural MPEG clock wrap does not cause a second clock adjustment.
-                long drift = ((mapped - expected + ClockWrap / 2) & ClockMask) - ClockWrap / 2;
+                // 仅在 >1s 真正跳变（或显式边界/恢复/跨重启）时重对齐，避免因正常多帧音频 PES 交织制造伪 discontinuity。
+                long drift = TimedTransportStream.ClockDiff(mapped, expected);
                 boundary |= Math.Abs(drift) > 90000;
                 if (boundary)
                 {
-                    _realOffset = (expected - rawClock!.Value) & ClockMask;
-                    mappedClock = expected;
+                    // 同时保障视频 DTS 与音频 PTS 均不倒退，避免恢复直播时触发音频 Non-monotonic DTS。
+                    long targetVideo = expected;
+                    if (bounds?.FirstAudioPts is { } firstAudio && _nextAudioClock is { } expectedAudioClock)
+                    {
+                        long avLead = TimedTransportStream.ClockDiff(rawClock!.Value, firstAudio);
+                        if (Math.Abs(avLead) <= 15L * 90_000)
+                        {
+                            long minVideoForAudio = (expectedAudioClock + avLead) & ClockMask;
+                            if (TimedTransportStream.ClockDiff(minVideoForAudio, targetVideo) > 0)
+                                targetVideo = minVideoForAudio;
+                        }
+                    }
+                    _realOffset = (targetVideo - rawClock!.Value) & ClockMask;
+                    mappedClock = targetVideo;
                 }
             }
-            _nextClock = ((mappedClock ?? _nextClock) + (long)Math.Round(s.Duration * 90000)) & ClockMask;
+            long durationTicks = (long)Math.Round(s.Duration * 90000);
+            long? estimatedNext = (mappedClock ?? _nextClock) is { } baseClock ? (baseClock + durationTicks) & ClockMask : null;
+            if (bounds is { } actualBounds)
+            {
+                long measuredVideoEnd = (actualBounds.LastVideoEnd + _realOffset) & ClockMask;
+                _nextClock = estimatedNext.HasValue && TimedTransportStream.ClockDiff(estimatedNext.Value, measuredVideoEnd) > 0
+                    ? estimatedNext.Value : measuredVideoEnd;
+                if (actualBounds.LastAudioEnd is { } rawAudioEnd)
+                    _nextAudioClock = (rawAudioEnd + _realOffset) & ClockMask;
+                else if (actualBounds.FirstAudioPts is { } rawAudioFirst)
+                    _nextAudioClock = (rawAudioFirst + _realOffset + durationTicks) & ClockMask;
+            }
+            else
+            {
+                _nextClock = estimatedNext;
+                if (_nextAudioClock.HasValue)
+                    _nextAudioClock = (_nextAudioClock.Value + durationTicks) & ClockMask;
+            }
             Append(new(s.File, s.Duration, boundary, start, Picture.Live, _realOffset), now);
             codecMayHaveChanged |= s.Discontinuity;
             first = false;
@@ -297,8 +451,15 @@ internal sealed class PlaybackTimeline(PlaybackVideoCodec lastLiveCodec = Playba
         {
             long firstSlot = Math.Max(_lastSlot + 1, SlotAt(now) - WaitingStartupSegments + 1);
             _firstSequence = Math.Max(_firstSequence, firstSlot);
+            // Native Huya playlists use epoch-based sequences. A tuner still polling across
+            // a gateway restart must also see an advancing sequence in the waiting playlist.
+            if (_useReorderedAvcSlate) _firstSequence = Math.Max(_firstSequence, now.ToUnixTimeSeconds());
             _targetDuration = MinimumTargetSeconds;
-            _nextClock = RetryMedia.GetStartTicks90k(firstSlot);
+            if (!_nextClock.HasValue)
+            {
+                _nextClock = InitialWaitingClock;
+                _nextAudioClock = InitialWaitingClock;
+            }
             _lastSlot = firstSlot - 1;
             _nextRetryAt = now;
             for (int i = 0; i < WaitingStartupSegments - 1; i++)
@@ -328,12 +489,17 @@ internal sealed class PlaybackTimeline(PlaybackVideoCodec lastLiveCodec = Playba
             long rawClock = RetryMedia.GetStartTicks90k(slot);
             int durationTicks = RetryMedia.GetDurationTicks90k(slot);
             double durationSeconds = durationTicks / 90000d;
-            _nextClock ??= rawClock;
-            long offset = (_nextClock.Value - rawClock) & ClockMask;
+            long startClock = _nextClock ?? InitialWaitingClock;
+            if (_nextAudioClock is { } audioNext && TimedTransportStream.ClockDiff(audioNext, startClock) > 0)
+                startClock = audioNext;
+            long offset = (startClock - rawClock) & ClockMask;
             string prefix = _picture == Picture.Waiting ? "waiting-" : "retry-";
-            string file = string.Create(CultureInfo.InvariantCulture, $"{prefix}{(_videoCodec == PlaybackVideoCodec.Hevc ? "hevc-" : "")}{slot}.ts");
+            // Jellyfin probes the first AVC segment to decide how many reordered frames to keep.
+            string variant = _videoCodec == PlaybackVideoCodec.Hevc ? "hevc-" : _useReorderedAvcSlate ? "reorder-" : "";
+            string file = string.Create(CultureInfo.InvariantCulture, $"{prefix}{variant}{slot}.ts");
             Append(new(file, durationSeconds, boundary, _nextRetryAt, _picture, offset), now);
-            _nextClock = (_nextClock.Value + durationTicks) & ClockMask;
+            _nextClock = (startClock + durationTicks) & ClockMask;
+            _nextAudioClock = _nextClock;
             _lastSlot = slot;
             _nextRetryAt += TimeSpan.FromSeconds(durationSeconds);
         }

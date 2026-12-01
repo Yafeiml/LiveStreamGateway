@@ -469,4 +469,120 @@ public sealed class PlaybackTimelineTests : IDisposable
         Assert.NotNull(abandoned.Render(_dir, First, Start, _ => true));
         Assert.Null(abandoned.Finish(Start.AddSeconds(125)));
     }
+
+    [Fact]
+    public void ColdWaitingStartsAtLowClockInsteadOfRandomHighWrapRegion()
+    {
+        const long mask = (1L << 33) - 1;
+        string initial = Render(null, 0, offline: true)!;
+        string first = Published(initial)[0];
+        Assert.True(_timeline.TryGetSegment(first, Start, out string source, out long offset));
+        long slot = long.Parse(Path.GetFileNameWithoutExtension(source).Split('-')[^1], CultureInfo.InvariantCulture);
+        long outputStart = (RetryMedia.GetStartTicks90k(slot) + offset) & mask;
+        Assert.Equal(PlaybackTimeline.InitialWaitingClock, outputStart);
+    }
+
+    [Fact]
+    public void RestartCheckpointPreservesMonotonicClockWithinViewerTimeoutAndResetsWhenStale()
+    {
+        const long mask = (1L << 33) - 1;
+        string checkpoint = Path.Combine(_dir, "timeline-clock.json");
+        var before = new PlaybackTimeline(checkpointPath: checkpoint);
+        WriteSource(First, 100, 3, 0);
+        // 模拟前一个进程时钟已经推到约 300 秒（27,000,000 ticks）
+        Assert.NotNull(before.Render(_dir, First, Start, _ => true, _ => PlaybackVideoCodec.Avc, _ => 27_000_000L));
+        before.FlushCheckpoint();
+        Assert.True(File.Exists(checkpoint));
+
+        // 10 秒后网关重启，新 FFmpeg 的原始时钟从 1.4 秒（126,000 ticks）起步。
+        WriteSource(Second, 110, 2, 10);
+        var after = new PlaybackTimeline(checkpointPath: checkpoint);
+        string resumed = after.Render(_dir, Second, Start.AddSeconds(10), _ => true, _ => PlaybackVideoCodec.Avc,
+            file => file.EndsWith(Name(Second, 110)) ? 126_000L : 396_000L)!;
+        string firstUri = Published(resumed)[0];
+        Assert.StartsWith("clock-", firstUri);
+        Assert.True(after.TryGetSegment(firstUri, Start.AddSeconds(10), out _, out long offset));
+        long mappedStart = (126_000L + offset) & mask;
+        // 必须严格大于重启前已推过的时钟，绝不回退到 126,000。
+        Assert.True(mappedStart > 27_000_000L);
+        Assert.True(mappedStart < (1L << 32));
+
+        // 超过 ViewerTimeout（2 分钟）后的冷启动不应复用过期断点。
+        var cold = new PlaybackTimeline(checkpointPath: checkpoint);
+        WriteSource(Second, 200, 2, 180);
+        string coldPlaylist = cold.Render(_dir, Second, Start.AddSeconds(180), _ => true, _ => PlaybackVideoCodec.Avc, _ => 126_000L)!;
+        Assert.Equal(Name(Second, 200), Published(coldPlaylist)[0]);
+    }
+
+    [Fact]
+    public void RealTsAudioLeadAfterRetryDoesNotRegressAudioClock()
+    {
+        const long mask = (1L << 33) - 1;
+        // 使用真实内嵌 TS 素材验证 TryReadClockBounds + 音视频双轨单调对齐。
+        byte[] slate0 = RetryMedia.GetSegment(0, hevc: false, waiting: false, reorder: true);
+        byte[] slate1 = RetryMedia.GetSegment(1, hevc: false, waiting: false, reorder: true);
+        string f0 = Path.Combine(_dir, Name(First, 10));
+        string f1 = Path.Combine(_dir, Name(First, 11));
+        File.WriteAllBytes(f0, slate0);
+        File.WriteAllBytes(f1, slate1);
+        Assert.True(TimedTransportStream.TryReadClockBounds(f0, out var b0));
+        Assert.True(b0.FirstAudioPts.HasValue);
+        Assert.True(b0.LastAudioEnd.HasValue);
+
+        // 写一个恢复后的真实分片：人为把音频流时间戳滞后或提前制造不对称，验证不会回退。
+        var lines = new List<string>
+        {
+            "#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:4", "#EXT-X-MEDIA-SEQUENCE:10",
+            "#EXT-X-DISCONTINUITY",
+            $"#EXTINF:{RetryMedia.GetDurationTicks90k(0) / 90000d:F6},", Name(First, 10),
+            $"#EXTINF:{RetryMedia.GetDurationTicks90k(1) / 90000d:F6},", Name(First, 11)
+        };
+        string manifestPath = Path.Combine(_dir, "stream.m3u8");
+        File.WriteAllLines(manifestPath, lines);
+        File.SetLastWriteTimeUtc(manifestPath, Start.UtcDateTime);
+
+        var timeline = new PlaybackTimeline();
+        string waiting = timeline.Render(_dir, null, Start, PlaybackSegmentValidation.CanResume,
+            confirmedOffline: true, useReorderedAvcSlate: true)!;
+        Assert.True(Tag(waiting, "#EXT-X-MEDIA-SEQUENCE:") >= Start.ToUnixTimeSeconds());
+        Assert.All(Media(waiting), file => Assert.StartsWith("waiting-reorder-", file));
+        string lastSlateUri = Published(waiting)[^1];
+        Assert.True(timeline.TryGetSegment(lastSlateUri, Start, out string slateFile, out long slateOffset));
+        long slateSlot = long.Parse(Path.GetFileNameWithoutExtension(slateFile).Split('-')[^1], CultureInfo.InvariantCulture);
+        long slateEnd = (RetryMedia.GetStartTicks90k(slateSlot) + slateOffset + RetryMedia.GetDurationTicks90k(slateSlot)) & mask;
+
+        File.SetLastWriteTimeUtc(manifestPath, Start.AddSeconds(2).UtcDateTime);
+        string resumed = timeline.Render(_dir, First, Start.AddSeconds(2), PlaybackSegmentValidation.CanResume,
+            useReorderedAvcSlate: true)!;
+        string liveUri = Published(resumed)[^2];
+        Assert.True(timeline.TryGetSegment(liveUri, Start.AddSeconds(2), out _, out long liveOffset));
+        long mappedVideo = (b0.FirstVideoDts + liveOffset) & mask;
+        long mappedAudio = (b0.FirstAudioPts!.Value + liveOffset) & mask;
+        Assert.True(TimedTransportStream.ClockDiff(mappedVideo, slateEnd) >= 0);
+        Assert.True(TimedTransportStream.ClockDiff(mappedAudio, slateEnd) >= 0);
+    }
+
+    [Fact]
+    public void ContinuousRealTsSegmentsNeverEmitSpuriousDiscontinuityOrClockShift()
+    {
+        var manifestPath = Path.Combine(_dir, "stream.m3u8");
+        var lines = new List<string> { "#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:4", "#EXT-X-MEDIA-SEQUENCE:10" };
+        for (int i = 0; i < 4; i++)
+        {
+            string name = Name(First, 10 + i);
+            File.WriteAllBytes(Path.Combine(_dir, name), RetryMedia.GetSegment(i, hevc: false, waiting: false, reorder: true));
+            if (i == 0) lines.Add("#EXT-X-DISCONTINUITY");
+            lines.Add($"#EXTINF:{RetryMedia.GetDurationTicks90k(i) / 90000d:F6},");
+            lines.Add(name);
+        }
+        File.WriteAllLines(manifestPath, lines);
+        File.SetLastWriteTimeUtc(manifestPath, Start.UtcDateTime);
+
+        var timeline = new PlaybackTimeline();
+        string playlist = timeline.Render(_dir, First, Start, PlaybackSegmentValidation.CanResume)!;
+        string[] uris = Published(playlist);
+        Assert.Equal(4, uris.Length);
+        Assert.All(uris, uri => Assert.DoesNotContain("clock-", uri));
+        Assert.Single(playlist.Split('\n'), line => line == "#EXT-X-DISCONTINUITY");
+    }
 }

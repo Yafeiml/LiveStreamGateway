@@ -29,10 +29,11 @@ public partial class StreamManagerService
         // A production stall can justify a switch only while this output tail stays put.
         internal HlsOutputProgress? OutputAtStart { get; init; }
         internal bool StartedForStalledLoss { get; init; }
+        internal bool StartedForFinalLoss { get; init; }
         internal bool StartedForTimeoutExit { get; init; }
     }
 
-    private enum HuyaSwitchEvidence { ProbeQuality, StalledLoss, PlaylistTimeoutExit }
+    private enum HuyaSwitchEvidence { ProbeQuality, StalledLoss, FinalSegmentLoss, PlaylistTimeoutExit }
     private sealed record HuyaLineSwitch(string Key, HuyaSwitchEvidence Evidence);
 
     internal static string SourceFingerprint(ChannelConfig channel)
@@ -40,6 +41,8 @@ public partial class StreamManagerService
         // Length-prefix fields: neither concatenation collisions nor credentials in logs/state keys.
         string[] fields = [(channel.Platform ?? "").ToLowerInvariant(), channel.Url ?? "",
             channel.Quality ?? "", channel.Cookies ?? ""];
+        if (fields[0] == "youtube" && channel.TitleFilter != null)
+            fields = [.. fields, channel.TitleFilter.ToUpperInvariant()];
         string canonical = string.Concat(fields.Select(value => $"{value.Length}:{value}"));
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
     }
@@ -48,7 +51,7 @@ public partial class StreamManagerService
     {
         Id = source.Id, Name = source.Name, Platform = source.Platform, Url = source.Url,
         Quality = source.Quality, Cookies = source.Cookies, CookieProfileKey = source.CookieProfileKey,
-        Enable = source.Enable
+        Enable = source.Enable, TitleFilter = source.TitleFilter
     };
 
     private HuyaChannelLineState GetHuyaLineState(ChannelConfig channel)
@@ -73,6 +76,9 @@ public partial class StreamManagerService
         int failures;
         lock (state)
         {
+            if (signal.FinalSegmentLoss)
+                state.RecordFinalSegmentLoss(signal.SessionId, signal.RouteGeneration,
+                    signal.SegmentIdentity, signal.OccurredAtUtc, DateTime.UtcNow);
             added = state.RecordTransportFailure(signal.SessionId, signal.RouteGeneration,
                 signal.SegmentIdentity, signal.OccurredAtUtc, DateTime.UtcNow);
             failures = state.RecentDistinctFailureCount(DateTime.UtcNow);
@@ -80,7 +86,8 @@ public partial class StreamManagerService
         if (!added) return;
         Globals.RecordContinuitySignal(signal.ChannelId, signal.Category);
         LogHuyaEvent(signal.ChannelId, "transport-failure",
-            $"category={signal.Category} session={ShortSessionId(signal.SessionId)} generation={signal.RouteGeneration} distinctFailures={failures}");
+            $"category={signal.Category} session={ShortSessionId(signal.SessionId)} generation={signal.RouteGeneration} distinctFailures={failures}" +
+            (signal.FinalSegmentLoss ? " finalSkip=true" : ""));
     }
 
     private static bool IsOutputStale(HlsOutputProgress? output, StreamingSession session, DateTime now)
@@ -102,14 +109,14 @@ public partial class StreamManagerService
         if (_stopping || token.IsCancellationRequested ||
             !_sessions.TryGetValue(channel.Id, out var active) || !ReferenceEquals(active, session)) return;
         if (string.Equals(channel.Platform, "huya", StringComparison.OrdinalIgnoreCase) &&
-            await session.HasHuyaPlaylistTimeoutExitAsync(token) &&
+            (session.IsHuyaFlv || await session.HasHuyaPlaylistTimeoutExitAsync(token)) &&
             TryScheduleHuyaProbe(channel, session, afterTimeoutExit: true)) return;
         await TryRecoverChannelAsync(channel, session, "ffmpeg-exited", token);
     }
 
     /// <summary>Only schedules network work; the manager loop and startup locks never wait on CDN probes.</summary>
     private bool TryScheduleHuyaProbe(ChannelConfig channel, StreamingSession session, bool forceStale = false,
-        bool onlyForStalledLoss = false, HuyaProbeJob? followUpProbe = null, bool afterTimeoutExit = false)
+        bool onlyForProductionLoss = false, HuyaProbeJob? followUpProbe = null, bool afterTimeoutExit = false)
     {
         if (!string.Equals(channel.Platform, "huya", StringComparison.OrdinalIgnoreCase)) return false;
         if (!Globals.Extractors.TryGetValue(channel.Id, out var raw) || raw is not HuyaExtractor extractor ||
@@ -127,13 +134,15 @@ public partial class StreamManagerService
                     state.SourceFingerprint != SourceFingerprint(channel)) return false;
                 var output = ReadOutputProgress(channel.Id);
                 bool stalledLoss = !afterTimeoutExit && state.HasStalledLossOutput(session.SessionId, session.RouteGeneration, now, output);
-                if (onlyForStalledLoss && !stalledLoss) return false;
+                bool finalLoss = !afterTimeoutExit && state.HasSustainedFinalLoss(session.SessionId, session.RouteGeneration, now);
+                bool productionLoss = stalledLoss || finalLoss;
+                if (onlyForProductionLoss && !productionLoss) return false;
                 // A normal batch can finish its healthy-current shortcut just as production stalls.
                 // Allow that same incident one follow-up with the backups included.
-                if (followUpProbe != null && (followUpProbe.StartedForStalledLoss ||
+                if (followUpProbe != null && (followUpProbe.StartedForStalledLoss || followUpProbe.StartedForFinalLoss ||
                     !state.IsCurrent(followUpProbe.SessionId, followUpProbe.Generation) ||
                     followUpProbe.Fingerprint != state.SourceFingerprint ||
-                    followUpProbe.OutputAtStart?.LastSequence != output?.LastSequence)) return false;
+                    (!finalLoss && followUpProbe.OutputAtStart?.LastSequence != output?.LastSequence))) return false;
                 if (_huyaProbeJobs.TryGetValue(channel.Id, out var existing))
                 {
                     if (existing.SessionId == session.SessionId && existing.Generation == session.RouteGeneration &&
@@ -144,9 +153,9 @@ public partial class StreamManagerService
                 if (afterTimeoutExit && (!CanProbeExitedSession(state, session, now) ||
                     _automaticRetryNotBefore.GetValueOrDefault(channel.Id) > now)) return false;
                 bool outputStale = afterTimeoutExit || forceStale || IsOutputStale(output, session, now);
-                if (!state.CanProbe(session.SessionId, session.RouteGeneration, now, outputStale || stalledLoss,
+                if (!state.CanProbe(session.SessionId, session.RouteGeneration, now, outputStale || productionLoss,
                     continuingProbe: afterTimeoutExit || followUpProbe != null))
-                    return !afterTimeoutExit && (outputStale || stalledLoss) && (state.AllCandidatesRetryAtUtc > now ||
+                    return !afterTimeoutExit && (outputStale || productionLoss) && (state.AllCandidatesRetryAtUtc > now ||
                         state.LastProbeAtUtc > now.AddSeconds(-HuyaChannelLineState.ProbeCooldownSeconds));
 
                 var current = extractor.SelectedLine;
@@ -156,19 +165,25 @@ public partial class StreamManagerService
                 // fall through into a blind same-route restart on each manager tick.
                 if (backups.Length == 0)
                     return !afterTimeoutExit && outputStale && extractor.Candidates.Count > 1;
-                HuyaLineCandidate[] candidates = afterTimeoutExit ? backups : [current, .. backups];
+                // A normal FLV disconnect can replay an old GOP on reconnection. Start a new
+                // FFmpeg timeline on the same CDN when a fresh probe shows it can serve FLV.
+                bool verifyCurrentOnExit = afterTimeoutExit && session.IsHuyaFlv;
+                HuyaLineCandidate[] candidates = afterTimeoutExit && !verifyCurrentOnExit ? backups : [current, .. backups];
                 state.MarkProbeStarted(now, afterTimeoutExit);
                 var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_huyaProbeStop.Token);
                 cancellation.CancelAfter(TimeSpan.FromSeconds(25));
-                var task = Task.Run(() => ProbeHuyaBatchAsync(extractor, current.Key, candidates, stalledLoss, cancellation.Token));
+                var task = Task.Run(() => ProbeHuyaBatchAsync(extractor, current.Key, candidates, productionLoss, verifyCurrentOnExit, cancellation.Token));
                 var job = new HuyaProbeJob(Guid.NewGuid(), now, state.SourceFingerprint, session.SessionId,
                     session.RouteGeneration, current.Key, extractor, candidates, cancellation, task)
-                    { OutputAtStart = output, StartedForStalledLoss = stalledLoss, StartedForTimeoutExit = afterTimeoutExit };
+                    { OutputAtStart = output, StartedForStalledLoss = stalledLoss, StartedForFinalLoss = finalLoss, StartedForTimeoutExit = afterTimeoutExit };
                 _huyaProbeJobs[channel.Id] = job;
                 _allHuyaProbeJobs[job.Id] = job;
+                // Wake the manager only once it can observe both the job and its completed task.
+                _ = task.ContinueWith(_ => NotifyConfigChanged(), CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                 LogHuyaEvent(channel.Id, "probe-started",
                     $"session={ShortSessionId(session.SessionId)} generation={session.RouteGeneration} current={current} candidates={candidates.Length}" +
-                    (afterTimeoutExit ? " trigger=playlist-timeout-exit" : ""));
+                    (verifyCurrentOnExit ? " trigger=flv-exit" : afterTimeoutExit ? " trigger=playlist-timeout-exit" : finalLoss ? " trigger=final-segment-loss" : ""));
                 return true;
             }
         }
@@ -181,7 +196,7 @@ public partial class StreamManagerService
     }
 
     private async Task<HuyaProbeBatch> ProbeHuyaBatchAsync(HuyaExtractor extractor, string currentKey,
-        HuyaLineCandidate[] candidates, bool stalledLoss, CancellationToken token)
+        HuyaLineCandidate[] candidates, bool requireBackup, bool verifyCurrentOnExit, CancellationToken token)
     {
         var results = new List<HuyaLineProbeResult>();
         bool acquired = false;
@@ -194,7 +209,10 @@ public partial class StreamManagerService
             {
                 var result = await probe.ProbeAsync(extractor, candidate, token).ConfigureAwait(false);
                 results.Add(result);
-                if (HuyaProbeDecisionPolicy.CanEndProbe(result, candidate.Key == currentKey, stalledLoss))
+                bool isCurrent = candidate.Key == currentKey;
+                if (verifyCurrentOnExit && isCurrent && !HuyaProbeDecisionPolicy.IsQualityFailure(result))
+                    break; // Healthy or unverifiable: rebuild this route without isolating it.
+                if (HuyaProbeDecisionPolicy.CanEndProbe(result, isCurrent, requireBackup))
                     break;
             }
             return new(results, false, DateTime.UtcNow);
@@ -204,7 +222,6 @@ public partial class StreamManagerService
         finally
         {
             if (acquired) _huyaProbeSlots.Release();
-            NotifyConfigChanged();
         }
     }
 
@@ -248,7 +265,8 @@ public partial class StreamManagerService
                     var output = ReadOutputProgress(channel.Id);
                     stale = IsOutputStale(output, session, now);
                     bool stalledLoss = IsSameLossStall(state, job, now, output);
-                    if (job.StartedForStalledLoss && !stalledLoss)
+                    bool finalLoss = state.HasSustainedFinalLoss(job.SessionId, job.Generation, now);
+                    if (job.StartedForStalledLoss && !stalledLoss && !finalLoss)
                     {
                         LogHuyaEvent(channel.Id, "probe-retained", "reason=production-stall-cleared action=keep-current");
                         continue;
@@ -264,13 +282,15 @@ public partial class StreamManagerService
                     bool stillFailing = stale || HasRecentTransportFailure(state, now);
                     var isolated = batch.Results.Where(item => state.IsLineIsolated(item.LineKey, now))
                         .Select(item => item.LineKey).ToHashSet(StringComparer.Ordinal);
-                    var selected = job.StartedForTimeoutExit
+                    var selected = job.StartedForTimeoutExit || finalLoss
                         ? HuyaProbeDecisionPolicy.SelectVerifiedBackup(job.CurrentLineKey, batch.Results, isolated)
                         : HuyaProbeDecisionPolicy.SelectAlternative(job.CurrentLineKey, batch.Results, stillFailing, isolated, stalledLoss);
                     if (selected != null) routeSwitch = new(selected.LineKey,
                         job.StartedForTimeoutExit ? HuyaSwitchEvidence.PlaylistTimeoutExit :
+                        finalLoss ? HuyaSwitchEvidence.FinalSegmentLoss :
                         stalledLoss ? HuyaSwitchEvidence.StalledLoss : HuyaSwitchEvidence.ProbeQuality);
-                    needsBackupProbe = !job.StartedForTimeoutExit && !job.StartedForStalledLoss && stalledLoss && batch.Results.Count == 1 &&
+                    needsBackupProbe = !job.StartedForTimeoutExit && !job.StartedForStalledLoss && !job.StartedForFinalLoss &&
+                        (stalledLoss || finalLoss) && batch.Results.Count == 1 &&
                         batch.Results[0].Success;
                     if (selected == null && batch.Results.Count == job.Candidates.Length &&
                         !batch.Results.Any(item => item.Success))
@@ -282,7 +302,7 @@ public partial class StreamManagerService
                 else if (job.StartedForTimeoutExit)
                     await TryRecoverChannelAsync(channel, session, "ffmpeg-exited", token);
                 else if (needsBackupProbe)
-                    TryScheduleHuyaProbe(channel, session, onlyForStalledLoss: true, followUpProbe: job);
+                    TryScheduleHuyaProbe(channel, session, onlyForProductionLoss: true, followUpProbe: job);
                 else if (stale && batch.Results.Any(item => item.Success))
                     await TryRecoverChannelAsync(channel, session, "manifest-stale", token);
                 else
@@ -322,7 +342,8 @@ public partial class StreamManagerService
                 live = configured == null ? null : SnapshotChannel(configured);
             }
             if (live == null || SourceFingerprint(live) != SourceFingerprint(channel)) return false;
-            if (reason != "ffmpeg-exited" && routeSwitch?.Evidence != HuyaSwitchEvidence.PlaylistTimeoutExit &&
+            bool inputUnavailable = reason == "ffmpeg-exited" || (reason == "youtube-source-expired" && session.YouTubeSourceExpired);
+            if (!inputUnavailable && routeSwitch?.Evidence != HuyaSwitchEvidence.PlaylistTimeoutExit &&
                 session.Process != null && SessionHasExited(session)) return false;
 
             if (signal != null)
@@ -335,9 +356,9 @@ public partial class StreamManagerService
                     pending?.OutputBaseline, ReadOutputProgress(channel.Id), session.CreatedAtUtc, DateTime.UtcNow);
                 if (evaluation.Disposition != MediaRecoveryDisposition.Recover) return false;
                 bool stalled = evaluation.Reason == "output-stalled";
-                if (TryScheduleHuyaProbe(channel, session, forceStale: stalled, onlyForStalledLoss: !stalled)) return false;
+                if (TryScheduleHuyaProbe(channel, session, forceStale: stalled, onlyForProductionLoss: !stalled)) return false;
             }
-            else if (routeSwitch == null && reason != "ffmpeg-exited" &&
+            else if (routeSwitch == null && !inputUnavailable &&
                 !IsOutputStale(ReadOutputProgress(channel.Id), session, DateTime.UtcNow)) return false;
 
             var budget = _automaticRecoveryBudgets.GetOrAdd(channel.Id, _ => new AutomaticRecoveryBudget());
@@ -350,7 +371,7 @@ public partial class StreamManagerService
                     expectedJob.Fingerprint != SourceFingerprint(live) ||
                     !_huyaLineStates.TryGetValue(channel.Id, out var state)) return false;
                 if (routeSwitch.Evidence == HuyaSwitchEvidence.PlaylistTimeoutExit &&
-                    (!expectedJob.StartedForTimeoutExit || !await session.HasHuyaPlaylistTimeoutExitAsync(token))) return false;
+                    (!expectedJob.StartedForTimeoutExit || (!session.IsHuyaFlv && !await session.HasHuyaPlaylistTimeoutExitAsync(token)))) return false;
                 lock (state)
                 {
                     now = DateTime.UtcNow;
@@ -368,6 +389,7 @@ public partial class StreamManagerService
                     bool stillFailing = routeSwitch.Evidence switch
                     {
                         HuyaSwitchEvidence.PlaylistTimeoutExit => true,
+                        HuyaSwitchEvidence.FinalSegmentLoss => state.HasSustainedFinalLoss(expectedJob.SessionId, expectedJob.Generation, now),
                         HuyaSwitchEvidence.StalledLoss => IsSameLossStall(state, expectedJob, now, output),
                         _ => IsOutputStale(output, session, now) || HasRecentTransportFailure(state, now)
                     };
@@ -412,8 +434,9 @@ public partial class StreamManagerService
                 $"reason={reason} session={ShortSessionId(session.SessionId)} action={(routeSwitch == null ? "rebuild" : "switch-and-rebuild")}" +
                 (routeSwitch?.Evidence switch
                 {
-                    HuyaSwitchEvidence.PlaylistTimeoutExit => " evidence=playlist-timeout-exit",
-                    HuyaSwitchEvidence.StalledLoss => " evidence=expired-segments-and-stalled-output",
+                    HuyaSwitchEvidence.PlaylistTimeoutExit => session.IsHuyaFlv ? " evidence=flv-exit-current-failed" : " evidence=playlist-timeout-exit",
+                    HuyaSwitchEvidence.FinalSegmentLoss => " evidence=sustained-final-segment-loss",
+                    HuyaSwitchEvidence.StalledLoss => " evidence=segment-loss-and-stalled-output",
                     HuyaSwitchEvidence.ProbeQuality => " evidence=probe-quality-failure",
                     _ => ""
                 }));
