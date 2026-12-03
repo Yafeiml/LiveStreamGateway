@@ -794,7 +794,7 @@ app.MapPost("/api/channels", async (ChannelConfig newChannel, bool? createOnly) 
             newChannel.Id = YouTubeExtractor.SuggestedChannelId(cleanUrl, sourceId, isChannel, newChannel.TitleFilter);
         if (string.IsNullOrWhiteSpace(newChannel.Quality) || newChannel.Quality == "OD") newChannel.Quality = "auto";
         if (newChannel.Quality != "auto" && !Regex.IsMatch(newChannel.Quality, @"^[1-9]\d{1,3}p(?:[1-9]\d{0,2})?$"))
-            return Results.BadRequest(new { error = "YouTube 画质格式应为 auto、2160p60 或 480p 等" });
+            return Results.BadRequest(new { error = "YouTube 画质格式应为 auto、1080p60 或 480p 等" });
     }
     else if (platform == "bilibili")
     {

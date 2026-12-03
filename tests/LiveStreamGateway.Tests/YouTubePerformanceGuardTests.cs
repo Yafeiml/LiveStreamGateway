@@ -95,6 +95,20 @@ public sealed class YouTubePerformanceGuardTests
         Assert.Equal(1, resolver.Calls);
     }
 
+    [Theory]
+    [InlineData(30, "2160p", "4K")]
+    [InlineData(50, "2160p50", "4K50")]
+    public async Task FallbackReasonDisplays4KAndPreservesTheRawRendition(int fps, string raw, string label)
+    {
+        var resolver = new Resolver(Renditions((2160, 60, "vp9"), (2160, fps, "avc1")));
+        var cache = new YouTubeSourceCache("fingerprint");
+        await cache.OpenAsync(Epoch, resolver.Resolve, Resolver.Prepare, Token);
+        Assert.Equal(("2160p60", raw, "low-throughput"), cache.RecordRecovery(Epoch.AddMinutes(1), "low-throughput"));
+        Assert.Equal($"出片速度低于实时，已切换至 {label}", cache.FallbackMessage);
+        var next = await cache.OpenAsync(Epoch.AddMinutes(1), resolver.Resolve, Resolver.Prepare, Token);
+        Assert.Equal(raw, next.Quality);
+    }
+
     [Fact]
     public async Task FailedPreparationInvalidatesAllSameResolutionCandidatesAndResolvesExactlyOnce()
     {

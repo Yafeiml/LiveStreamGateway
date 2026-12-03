@@ -797,8 +797,6 @@ function createChannelCardHtml(ch, canReorder = true) {
     const canPreview = ch.enable && Boolean(ch.hlsUrl) &&
         (ch.isLive || ch.channelState === 'Ready' || ch.channelState === 'Offline' || canWake);
     const previewTitle = canWake ? '打开频道，等待唤醒' : ch.channelState === 'Offline' ? '打开频道，等待开播' : '试播';
-    let outputQuality = ch.actualQuality ? youtubeQualityLabel(ch.actualQuality) : '—';
-    if (ch.performanceFallback) outputQuality += '（性能回退）';
     const previewBtnHtml = canPreview
         ? `<button class="btn-icon" data-channel-action="preview" title="${previewTitle}" aria-label="${previewTitle}">
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
@@ -846,13 +844,9 @@ function createChannelCardHtml(ch, canReorder = true) {
                         <span class="info-value">${escapeHtml(ch.id)}</span>
                     </div>
                     <div class="info-item">
-                        <span class="info-label">${platformKey === 'youtube' ? '所选画质:' : '画质等级:'}</span>
-                        <span class="info-value">${escapeHtml(platformKey === 'youtube' ? youtubeQualityLabel(ch.quality) : ch.quality || 'OD')}</span>
+                        <span class="info-label">画质等级:</span>
+                        <span class="info-value">${platformKey === 'youtube' ? youtubeCardQualityHtml(ch) : escapeHtml(ch.quality || 'OD')}</span>
                     </div>
-                    ${platformKey === 'youtube' && ch.enable ? `<div class="info-item">
-                        <span class="info-label">实际输出:</span>
-                        <span class="info-value" title="${escapeHtml(ch.performanceFallbackReason || outputQuality)}">${escapeHtml(outputQuality)}</span>
-                    </div>` : ''}
                     <div class="info-item">
                         <span class="info-label">Cookie 授权:</span>
                         <span class="info-value">${cookieDisplayText}</span>
@@ -1241,11 +1235,25 @@ function youtubeSourceUrl(rawUrl) {
 
 const YOUTUBE_QUALITY_PRESETS = ['2160p60', '1440p60', '1080p60', '1080p', '720p60', '720p', '480p'];
 
-function youtubeQualityLabel(value) {
-    if (!value || /^(auto|OD)$/i.test(value)) return '自动（最高 4K60，按源回退）';
-    if (/^2160p/i.test(value)) return value + ' 4K';
-    if (/^(1080|1440)p/i.test(value)) return value + ' HD';
+function youtubeQualityLabel(value, compact = false) {
+    if (!value || /^(auto|OD)$/i.test(value)) return compact ? '自动' : '自动（最高 4K60，按源回退）';
+    const fourK = /^2160p(\d*)$/i.exec(value);
+    if (fourK) return '4K' + fourK[1];
+    if (!compact && /^(1080|1440)p/i.test(value)) return value + ' HD';
     return value;
+}
+
+function youtubeCardQualityHtml(ch) {
+    const selected = escapeHtml(youtubeQualityLabel(ch.quality, true));
+    if (!ch.isLive || ch.channelState !== 'Streaming' || !ch.actualQuality) return selected;
+
+    const actual = escapeHtml(youtubeQualityLabel(ch.actualQuality, true));
+    if (ch.performanceFallback === true) {
+        const reason = escapeHtml(ch.performanceFallbackReason || '性能回退');
+        return `${selected}<span class="quality-fallback" title="${reason}">（回退 ${actual}）</span>`;
+    }
+    if (actual === selected) return selected;
+    return selected === '自动' ? `自动（${actual}）` : `${selected}（实际 ${actual}）`;
 }
 
 function youtubeQualityHint(text, showPresets = false) {

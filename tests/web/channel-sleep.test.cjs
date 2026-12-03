@@ -79,13 +79,3 @@ test('sleeping and waking channels accept preview, respecting disabled state and
     assert.doesNotMatch(card({ enable: false, channelState: 'Sleeping' }), /data-channel-action="preview"|>休眠中</);
     assert.doesNotMatch(card({ channelState: 'Sleeping', hlsUrl: null }), /data-channel-action="preview"/);
 });
-
-test('only the measured YouTube output is labelled as a performance fallback', () => {
-    const { context } = dashboard();
-    const youtube = { ...channel, platform: 'youtube', quality: '2160p60', actualQuality: '1080p60' };
-    const card = context.createChannelCardHtml({ ...youtube, performanceFallback: true, performanceFallbackReason: '慢 "测试"' });
-    assert.match(card, />2160p60 4K</);
-    assert.match(card, /title="慢 &quot;测试&quot;">1080p60 HD（性能回退）</);
-    assert.doesNotMatch(context.createChannelCardHtml(youtube), /性能回退/);
-    assert.doesNotMatch(context.createChannelCardHtml({ ...channel, performanceFallback: true }), /性能回退/);
-});

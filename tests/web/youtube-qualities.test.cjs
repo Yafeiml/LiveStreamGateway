@@ -25,7 +25,7 @@ function qualityField() {
         }
     });
     app.runInContext(context);
-    return { field, setQualities: context.setYoutubeQualities };
+    return { field, setQualities: context.setYoutubeQualities, label: context.youtubeQualityLabel };
 }
 
 test('an unprobed channel offers all seven presets and defaults to automatic', () => {
@@ -34,7 +34,7 @@ test('an unprobed channel offers all seven presets and defaults to automatic', (
     assert.deepEqual(field.options.map(option => option.value), presets);
     assert.equal(field.value, 'auto');
     assert.equal(field.options[0].text, '自动（最高 4K60，按源回退）');
-    assert.equal(field.options[1].text, '2160p60 4K');
+    assert.equal(field.options[1].text, '4K60');
 });
 
 test('an offline probe preserves a preset or a custom cap without an unavailable label', () => {
@@ -59,4 +59,81 @@ test('a live probe replaces presets with the actual qualities and preserves the 
     assert.deepEqual(field.options.map(option => option.value), ['auto', '1080p', '720p60']);
     assert.equal(field.options[1].text, '1080p HD');
     assert.equal(field.value, '1080p');
+});
+
+test('2160p, 2160p50 and 2160p60 use 4K labels while retaining their original option values', () => {
+    const { field, setQualities, label } = qualityField();
+    assert.equal(label('2160P50'), '4K50');
+    const qualities = ['2160p', '2160p50', '2160p60'];
+    for (const selected of qualities) {
+        setQualities(qualities, selected, true);
+        assert.deepEqual(field.options.map(option => [option.value, option.text]), [
+            ['auto', '自动（最高 4K60，按源回退）'],
+            ['2160p', '4K'], ['2160p50', '4K50'], ['2160p60', '4K60']
+        ]);
+        assert.equal(field.value, selected);
+    }
+});
+
+function renderCard(overrides) {
+    const context = vm.createContext({ document: { addEventListener() {} } });
+    app.runInContext(context);
+    return context.createChannelCardHtml({
+        id: 'sample', name: '测试频道', platform: 'youtube', url: 'https://www.youtube.com/@sample/live',
+        enable: true, channelState: 'Streaming', isLive: true, quality: '2160p60', ...overrides
+    });
+}
+
+function qualityRow(card) {
+    const match = card.match(/<span class="info-label">画质等级:<\/span>([\s\S]*?)<\/div>/);
+    assert.ok(match, 'missing quality row');
+    return { html: match[1], text: match[1].replace(/<[^>]+>/g, '').trim() };
+}
+
+test('every platform has the same four card detail rows', () => {
+    for (const platform of ['huya', 'douyu', 'bilibili', 'youtube']) {
+        const card = renderCard({ platform, quality: platform === 'youtube' ? '2160p60' : 'OD',
+            actualQuality: '1080p60', performanceFallback: true });
+        assert.deepEqual([...card.matchAll(/<span class="info-label">([^<]*)<\/span>/g)].map(m => m[1]),
+            ['频道 ID:', '画质等级:', 'Cookie 授权:', '源链接:'], platform);
+        if (platform !== 'youtube') assert.equal(qualityRow(card).text, 'OD');
+    }
+});
+
+test('sleeping, offline and unmeasured YouTube cards show only the selected cap', () => {
+    for (const channelState of ['Sleeping', 'Offline']) {
+        const row = qualityRow(renderCard({ channelState, isLive: false, actualQuality: '1080p60', performanceFallback: true }));
+        assert.equal(row.text, '4K60');
+        assert.doesNotMatch(row.html, /quality-fallback/);
+    }
+    const row = qualityRow(renderCard({ quality: 'auto', actualQuality: null, performanceFallback: true }));
+    assert.equal(row.text, '自动');
+    assert.doesNotMatch(row.html, /quality-fallback/);
+});
+
+test('YouTube cards combine the cap with a measured output only when it adds information', () => {
+    const cases = [
+        ['2160p60', '2160p60', '4K60'],
+        ['2160p', '2160p', '4K'],
+        ['auto', '2160p60', '自动（4K60）'],
+        ['auto', '2160p50', '自动（4K50）'],
+        ['2160p60', '1080p60', '4K60（实际 1080p60）'],
+        ['1080p60', '1080p60', '1080p60']
+    ];
+    for (const [quality, actualQuality, expected] of cases) {
+        const row = qualityRow(renderCard({ quality, actualQuality, performanceFallback: false }));
+        assert.equal(row.text, expected);
+        assert.doesNotMatch(row.html, /quality-fallback/);
+    }
+});
+
+test('YouTube highlights only the performance fallback note and escapes the full reason in its tooltip', () => {
+    const reason = '出片速度低于实时，已切换至 1080p60（"测试" & <备注>）';
+    for (const [quality, expected] of [['auto', '自动（回退 1080p60）'], ['2160p60', '4K60（回退 1080p60）']]) {
+        const row = qualityRow(renderCard({ quality, actualQuality: '1080p60', performanceFallback: true,
+            performanceFallbackReason: reason }));
+        assert.equal(row.text, expected);
+        assert.match(row.html, /<span\b[^>]*class="[^"]*\bquality-fallback\b[^"]*"[^>]*>（回退 1080p60）<\/span>/);
+        assert.match(row.html, /title="出片速度低于实时，已切换至 1080p60（&quot;测试&quot; &amp; &lt;备注&gt;）"/);
+    }
 });

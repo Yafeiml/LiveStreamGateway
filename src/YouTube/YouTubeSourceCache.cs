@@ -164,7 +164,8 @@ internal sealed class YouTubeSourceCache(string fingerprint)
         _selected = next;
         _previousRecovery = null;
         string detail = reason == "low-throughput" ? "出片速度低于实时" : "重复跳片或时间戳跳变";
-        _fallbackMessage = $"{detail}，已切换至 {next.Quality}";
+        var displayQuality = next.Quality.Replace("2160p", "4K", StringComparison.OrdinalIgnoreCase);
+        _fallbackMessage = $"{detail}，已切换至 {displayQuality}";
         return _change = (from, next.Quality, reason);
     }
 }

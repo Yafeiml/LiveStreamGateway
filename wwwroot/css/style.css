@@ -402,7 +402,8 @@ body {
 /* Channels Grid */
 .channels-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+    grid-auto-rows: 1fr;
     gap: 20px;
 }
 
@@ -742,6 +743,7 @@ body.channel-drag-active * {
     display: flex;
     justify-content: space-between;
     align-items: center;
+    gap: 8px;
     font-size: 12px;
     line-height: 1.4;
 }
@@ -755,11 +757,15 @@ body.channel-drag-active * {
 .info-value {
     color: var(--text-secondary);
     font-weight: 500;
-    max-width: 65%;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     text-align: right;
+}
+
+.quality-fallback {
+    color: #d9ad73;
 }
 
 .channel-actions {
