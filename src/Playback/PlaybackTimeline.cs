@@ -40,7 +40,7 @@ internal sealed class PlaybackTimeline(
     private bool _checkpointChecked;
     private int _codecReadAttempts;
     private TimeSpan _stallGrace = TimeSpan.FromSeconds(10);
-    private enum Picture { Live, Retry, Waiting }
+    private enum Picture { Live, Retry, Waiting, Waking }
     private Picture _picture;
     private bool _finished;
     internal PlaybackVideoCodec LastLiveCodec { get; private set; } = lastLiveCodec;
@@ -76,7 +76,7 @@ internal sealed class PlaybackTimeline(
         Func<string, PlaybackVideoCodec>? getCodec = null, Func<string, long?>? readVideoClock = null,
         bool confirmedOffline = false, bool sourceError = false,
         Func<PlaybackVideoCodec, PlaybackVideoCodec, bool, string?>? selectCompatibleSession = null,
-        bool useReorderedAvcSlate = false)
+        bool useReorderedAvcSlate = false, bool waking = false)
     {
         lock (_gate)
         {
@@ -94,6 +94,13 @@ internal sealed class PlaybackTimeline(
 
             getCodec ??= PlaybackSegmentValidation.GetVideoCodec;
             bool noNativeSession = sourceSessionId == null;
+            // An on-demand viewer can arrive while FFmpeg has published only its first part.
+            // Establish the opening presentation before considering the normal two-part handoff.
+            if (waking && _window.Count == 0)
+            {
+                BeginOpeningSlate(now, Picture.Waking);
+                AppendSlateUntil(now);
+            }
             var source = ReadSource(channelDirectory, sourceSessionId);
             if (source != null && _waitingCodec != PlaybackVideoCodec.Unknown && now - source.Written <= Grace(source.TargetDuration))
                 source = SelectWaitingSource(source, ref sourceSessionId, channelDirectory, getCodec, selectCompatibleSession);
@@ -102,12 +109,12 @@ internal sealed class PlaybackTimeline(
                     readVideoClock, now);
             if (confirmedOffline && noNativeSession && _picture != Picture.Waiting)
             {
-                BeginWaiting(now);
+                BeginOpeningSlate(now, Picture.Waiting);
             }
             if (_window.Count == 0 && _picture == Picture.Live) return null;
 
             bool replaced = _realSession != sourceSessionId;
-            if (sourceError && noNativeSession && _picture == Picture.Waiting)
+            if (sourceError && noNativeSession && _picture is Picture.Waiting or Picture.Waking)
                 _picture = Picture.Retry;
             else if (_picture == Picture.Live && CanInsertRetry && (replaced || now - _lastRealAdvance >= _stallGrace))
             {
@@ -445,7 +452,7 @@ internal sealed class PlaybackTimeline(
         catch (UnauthorizedAccessException) { return false; }
     }
 
-    private void BeginWaiting(DateTimeOffset now)
+    private void BeginOpeningSlate(DateTimeOffset now, Picture picture)
     {
         if (_window.Count == 0)
         {
@@ -472,7 +479,7 @@ internal sealed class PlaybackTimeline(
         if (_waitingCodec == PlaybackVideoCodec.Unknown)
             _waitingCodec = LastLiveCodec == PlaybackVideoCodec.Hevc ? PlaybackVideoCodec.Hevc : PlaybackVideoCodec.Avc;
         _videoCodec = _waitingCodec;
-        _picture = Picture.Waiting;
+        _picture = picture;
     }
 
     private static long SlotAt(DateTimeOffset time) => Math.Max(0L,
@@ -493,7 +500,7 @@ internal sealed class PlaybackTimeline(
             if (_nextAudioClock is { } audioNext && TimedTransportStream.ClockDiff(audioNext, startClock) > 0)
                 startClock = audioNext;
             long offset = (startClock - rawClock) & ClockMask;
-            string prefix = _picture == Picture.Waiting ? "waiting-" : "retry-";
+            string prefix = _picture switch { Picture.Waiting => "waiting-", Picture.Waking => "waking-", _ => "retry-" };
             // Jellyfin probes the first AVC segment to decide how many reordered frames to keep.
             string variant = _videoCodec == PlaybackVideoCodec.Hevc ? "hevc-" : _useReorderedAvcSlate ? "reorder-" : "";
             string file = string.Create(CultureInfo.InvariantCulture, $"{prefix}{variant}{slot}.ts");
@@ -542,6 +549,9 @@ internal sealed class PlaybackTimeline(
         if (_finished) output.Append("#EXT-X-ENDLIST\n");
         return output.ToString();
     }
+
+    internal static (long Sequence, double Duration)[] ReadPublishedDurations(string directory, string sourceSession) =>
+        ReadSource(directory, sourceSession)?.Segments.Select(s => (s.Sequence, s.Duration)).ToArray() ?? [];
 
     internal static (long Sequence, string File)[] ReadCompatibilityInput(string directory, string sourceSession, long? after)
     {

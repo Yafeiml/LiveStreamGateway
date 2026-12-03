@@ -38,11 +38,49 @@ public sealed class PlaybackTimelineTests : IDisposable
 
     private string? Render(string? id, double seconds, Func<string, bool>? verify = null, Func<string, PlaybackVideoCodec>? codec = null,
         Func<string, long?>? readClock = null, bool offline = false, bool sourceError = false,
-        Func<PlaybackVideoCodec, PlaybackVideoCodec, bool, string?>? select = null) =>
+        Func<PlaybackVideoCodec, PlaybackVideoCodec, bool, string?>? select = null, bool waking = false) =>
             _timeline.Render(_dir, id, Start.AddSeconds(seconds), verify ?? (_ => true),
                 codec ?? (_ => PlaybackVideoCodec.Avc), readClock ?? (f => long.Parse(File.ReadAllText(f), CultureInfo.InvariantCulture)),
-                confirmedOffline: offline, sourceError: sourceError, selectCompatibleSession: select);
+                confirmedOffline: offline, sourceError: sourceError, selectCompatibleSession: select, waking: waking);
     private bool CanRead(string name, double seconds) => _timeline.TryGetSegment(name, Start.AddSeconds(seconds), out _, out _);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WakingStartsImmediatelyAndOnlyHandsOffToTwoDecodableSegments(bool offlineFirst)
+    {
+        WriteSource(First, 20, 1, 0);
+        string opening = Render(First, 0, waking: true)!;
+        Assert.Equal(8, Media(opening).Length);
+        Assert.All(Media(opening), file => Assert.StartsWith("waking-", file));
+        Assert.All(Published(opening), file => Assert.True(CanRead(file, 0)));
+        Assert.Equal(opening, Render(First, 0, waking: true));
+        string prefix = "waking-";
+        if (offlineFirst)
+        {
+            prefix = "waiting-";
+            string waiting = Render(null, 4, offline: true)!;
+            Assert.StartsWith(prefix, Media(waiting)[^1]);
+            Assert.DoesNotContain("#EXT-X-ENDLIST", waiting);
+        }
+        WriteSource(First, 20, 2, 6);
+        Assert.StartsWith(prefix, Media(Render(First, 6, path => !path.EndsWith(Name(First, 20)))!)[^1]);
+        WriteSource(First, 21, 2, 8);
+        string live = Render(First, 8)!;
+        Assert.Equal([Name(First, 21), Name(First, 22)], Media(live)[^2..]);
+        Assert.DoesNotContain("#EXT-X-ENDLIST", live);
+        Assert.Equal(Tag(opening, "#EXT-X-MEDIA-SEQUENCE:"), Tag(live, "#EXT-X-MEDIA-SEQUENCE:"));
+    }
+
+    [Fact]
+    public void FailedWakeShowsRetryThenClosesWhenEnded()
+    {
+        Assert.StartsWith("waking-", Media(Render(null, 0, waking: true)!)[^1]);
+        string retry = Render(null, 4, sourceError: true)!;
+        Assert.StartsWith("retry-", Media(retry)[^1]);
+        Assert.Single(retry.Split('\n'), line => line == "#EXT-X-DISCONTINUITY");
+        Assert.EndsWith("#EXT-X-ENDLIST\n", _timeline.Finish(Start.AddSeconds(5)));
+    }
 
     [Fact]
     public void FirstViewerRequiresCurrentSessionAndFreshCompletedRealFile()

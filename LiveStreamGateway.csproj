@@ -23,7 +23,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="assets\LiveStreamGateway.ico" LogicalName="LiveStreamGateway.AppIcon.ico" />
-    <EmbeddedResource Include="assets\retry*.ts;assets\waiting*.ts" LogicalName="LiveStreamGateway.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="assets\retry*.ts;assets\waiting*.ts;assets\waking*.ts" LogicalName="LiveStreamGateway.%(Filename)%(Extension)" />
     <Content Update="config.example.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>

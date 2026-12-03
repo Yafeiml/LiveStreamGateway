@@ -20,6 +20,10 @@ internal sealed record YouTubeLiveSource(YouTubeTrack Video, YouTubeTrack? Audio
 {
     internal YouTubeLiveSource? Fallback { get; init; }
     internal YouTubeLiveInput? FragmentInput { get; init; }
+    internal DateTime ResolvedAtUtc { get; init; } = DateTime.UtcNow;
+    internal string? BroadcastId { get; init; }
+    internal IReadOnlyList<YouTubeLiveSource> Alternates { get; init; } = [];
+    internal bool Reused { get; init; }
 }
 
 internal static class YouTubeExtractor
@@ -550,11 +554,23 @@ internal static class YouTubeExtractor
         var cap = ParseQuality(quality);
         string? title = Text(root, "title");
         var qualities = videos.Select(v => QualityName(v.Video)).Distinct().ToArray();
-        var choices = videos.Select(v => new YouTubeLiveSource(v.Video, v.Audio, qualities, QualityName(v.Video), title)).ToList();
+        var resolved = DateTime.UtcNow;
+        var broadcastId = Text(root, "id");
+        var choices = videos.Select(v => new YouTubeLiveSource(v.Video, v.Audio, qualities, QualityName(v.Video), title)
+            { ResolvedAtUtc = resolved, BroadcastId = broadcastId }).ToList();
         var selected = SelectAvailable(choices)
             ?? throw new InvalidOperationException(AccessDiagnostic(diagnostic) ?? "YouTube 当前没有可接入的带音轨直播格式。");
-        return selected.Video.LiveFragments
-            ? selected with { Fallback = SelectAvailable(choices.Where(v => !v.Video.LiveFragments)) } : selected;
+        var fallback = selected.Video.LiveFragments ? SelectAvailable(choices.Where(v => !v.Video.LiveFragments)) : null;
+        // Keep lower rungs available when every input exceeded the user's FPS cap.
+        double allowedFps = Math.Max(cap.Fps, Math.Round(selected.Video.Fps));
+        var alternates = choices.Where(v => Math.Round(v.Video.Fps) <= allowedFps &&
+                v.Video.Height <= selected.Video.Height && (v.Video.Height < selected.Video.Height ||
+                Math.Round(v.Video.Fps) <= Math.Round(selected.Video.Fps)) && v.Video != selected.Video)
+            .OrderByDescending(v => YouTubeFfmpeg.CanCopyVideo(v.Video.Codec))
+            .ThenByDescending(v => v.Video.Height).ThenByDescending(v => Math.Round(v.Video.Fps))
+            .ThenBy(v => v.Video.LiveFragments)
+            .DistinctBy(v => (v.Quality, YouTubeFfmpeg.CanCopyVideo(v.Video.Codec))).ToArray();
+        return selected with { Fallback = fallback, Alternates = alternates };
 
         YouTubeLiveSource? SelectAvailable(IEnumerable<YouTubeLiveSource> candidates)
         {

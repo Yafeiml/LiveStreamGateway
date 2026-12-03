@@ -36,7 +36,8 @@ internal sealed class YouTubeLiveInput : IDisposable
         _checkedAt = Environment.TickCount64;
     }
 
-    internal static async Task<YouTubeLiveSource> PrepareAsync(YouTubeLiveSource source, CancellationToken ct, HttpClient? client = null)
+    internal static async Task<YouTubeLiveSource> PrepareAsync(YouTubeLiveSource source, CancellationToken ct,
+        HttpClient? client = null, bool reusingSource = false)
     {
         if (!source.Video.LiveFragments || source.Audio is not { LiveFragments: true } audio) return source;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -52,6 +53,11 @@ internal sealed class YouTubeLiveInput : IDisposable
                 VerifyFragment(client, audio, head - 1, timeout.Token));
             return source with { FragmentInput = new(client, source, head, heads[0].Duration) };
         }
+        catch (HttpRequestException ex) when (reusingSource &&
+            ex.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.Gone)
+        {
+            throw new InvalidOperationException("YouTube 缓存的直播源已失效。");
+        }
         catch (Exception ex) when (!ct.IsCancellationRequested &&
             ex is HttpRequestException or IOException or InvalidDataException or OperationCanceledException)
         {
@@ -62,7 +68,8 @@ internal sealed class YouTubeLiveInput : IDisposable
     private static async Task VerifyFragment(HttpClient client, YouTubeTrack track, long seq, CancellationToken ct)
     {
         using var response = await Fetch(client, track, seq, ct);
-        if (!response.IsSuccessStatusCode || Number(response, "X-Sequence-Num") != seq)
+        response.EnsureSuccessStatusCode();
+        if (Number(response, "X-Sequence-Num") != seq)
             throw new InvalidDataException();
         using var stream = await response.Content.ReadAsStreamAsync(ct);
         if (await stream.ReadAsync(new byte[1], ct) == 0) throw new InvalidDataException();

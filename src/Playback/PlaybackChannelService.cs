@@ -17,7 +17,8 @@ public partial class StreamManagerService
     private static string TimelineCheckpointPath(string channelId) =>
         Path.Combine(Globals.HLS_FULL_PATH, channelId, "timeline-clock.json");
 
-    internal string? ReadPlaybackManifest(string channelId, bool confirmedOffline = false, bool sourceError = false)
+    internal string? ReadPlaybackManifest(string channelId, bool confirmedOffline = false, bool sourceError = false,
+        bool waking = false)
     {
         var config = GetEnabledChannel(channelId);
         // Jellyfin probes the AVC waiting slate before it sees the live stream's reordered frames.
@@ -34,9 +35,20 @@ public partial class StreamManagerService
             if (!channel.Current.HasRecentViewer(now)) session?.Compatibility.Release();
             return channel.Current.Render(directory, sessionId, now, PlaybackSegmentValidation.CanResume,
                 confirmedOffline: confirmedOffline, sourceError: sourceError,
-                useReorderedAvcSlate: useReorderedAvcSlate,
+                useReorderedAvcSlate: useReorderedAvcSlate, waking: waking,
                 selectCompatibleSession: (input, target, shortenGops) => session?.Compatibility.Select(FFMPEG_EXE_PATH,
                     directory, session.SessionId, input, target, shortenGops, now, details => LogLifecycle(channelId, "waiting-codec", details)));
+        }
+    }
+
+    private void ResetSleepingPlayback(string channelId)
+    {
+        var channel = _playback.GetOrAdd(channelId, id => new(TimelineCheckpointPath(id)));
+        lock (channel)
+        {
+            channel.Current.Finish(DateTimeOffset.UtcNow);
+            channel.Current = new(channel.Current.LastLiveCodec, TimelineCheckpointPath(channelId));
+            channel.Finished.Clear();
         }
     }
 
@@ -66,24 +78,12 @@ public partial class StreamManagerService
         }
     }
 
-    private bool HasRecentPlaybackViewer(string channelId)
-    {
-        if (!_playback.TryGetValue(channelId, out var channel)) return false;
-        lock (channel) return channel.Current.HasRecentViewer(DateTimeOffset.UtcNow);
-    }
-
     private void ReleaseIdleCompatibility(string channelId, StreamingSession session)
     {
         if (!_playback.TryGetValue(channelId, out var channel)) return;
         lock (channel)
             if (!channel.Current.HasRecentViewer(DateTimeOffset.UtcNow))
                 session.Compatibility.Release();
-    }
-
-    private bool HasActivePlayback(string channelId)
-    {
-        if (!_playback.TryGetValue(channelId, out var channel)) return false;
-        lock (channel) return channel.Current.HasStarted;
     }
 
     internal bool TryGetPublishedSegment(string channelId, string publicName, out string sourceName, out long offset)

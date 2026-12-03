@@ -17,6 +17,7 @@
   "Channels": [
     {
       "Id": "huya_eslcs",
+      "AutoSleep": false,
       "Name": "虎牙-CS赛事",
       "Platform": "huya",
       "Url": "https://www.huya.com/eslcs",

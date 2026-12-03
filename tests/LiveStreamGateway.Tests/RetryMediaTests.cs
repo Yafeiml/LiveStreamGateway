@@ -17,7 +17,11 @@ public class RetryMediaTests
     [InlineData(1795938556L, true, true)]
     [InlineData(27962L, false, false, true)]
     [InlineData(27962L, false, true, true)]
-    public void ConsecutiveLoopsKeepTransportCountersAndMediaClocks(long slot, bool hevc, bool waiting, bool reorder = false)
+    [InlineData(27962L, false, false, false, true)]
+    [InlineData(27962L, true, false, false, true)]
+    [InlineData(27962L, false, false, true, true)]
+    public void ConsecutiveLoopsKeepTransportCountersAndMediaClocks(long slot, bool hevc, bool waiting,
+        bool reorder = false, bool waking = false)
     {
         var lastCounter = new Dictionary<int, int>();
         long clockMask = (1L << 33) - 1;
@@ -25,7 +29,8 @@ public class RetryMediaTests
         int videoCount = 0, audioCount = 0;
         for (long n = slot; n < slot + 5; n++)
         {
-            byte[] data = RetryMedia.GetSegment(n, hevc, waiting, reorder);
+            var slate = waking ? PlaybackSlate.Waking : waiting ? PlaybackSlate.Waiting : PlaybackSlate.Retry;
+            byte[] data = RetryMedia.GetSegment(n, hevc, slate, reorder);
             long? firstVideo = null, firstAudio = null;
             long? firstPcr = null;
             var presentationTimes = new List<long>();

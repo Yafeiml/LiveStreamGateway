@@ -6,11 +6,15 @@ namespace LiveStreamGateway.Tests;
 public sealed class YouTubePlaybackSlateTests
 {
     [Theory]
-    [InlineData("YouTube", true)]
-    [InlineData("huya", true)]
-    [InlineData("bilibili", false)]
-    [InlineData("douyu", false)]
-    public void OfflineManifestUsesThePlatformsAvcWaitingSlate(string platform, bool reordered)
+    [InlineData("YouTube", true, false)]
+    [InlineData("huya", true, false)]
+    [InlineData("bilibili", false, false)]
+    [InlineData("douyu", false, false)]
+    [InlineData("YouTube", true, true)]
+    [InlineData("huya", true, true)]
+    [InlineData("bilibili", false, true)]
+    [InlineData("douyu", false, true)]
+    public void OpeningManifestUsesThePlatformsAvcSlate(string platform, bool reordered, bool waking)
     {
         var channel = new ChannelConfig { Id = "yt-slate-test-" + Guid.NewGuid().ToString("N"), Platform = platform };
         var previous = Globals.StreamManager;
@@ -18,11 +22,12 @@ public sealed class YouTubePlaybackSlateTests
         try
         {
             using var service = new StreamManagerService();
-            var playlist = Assert.IsType<string>(service.ReadPlaybackManifest(channel.Id, confirmedOffline: true));
+            var playlist = Assert.IsType<string>(service.ReadPlaybackManifest(channel.Id, confirmedOffline: !waking, waking: waking));
             var segment = playlist.Split('\n').First(line => line.EndsWith(".ts", StringComparison.Ordinal));
             Assert.True(service.TryGetPublishedSegment(channel.Id, segment, out var sourceName, out _));
-            Assert.StartsWith("waiting-", sourceName);
-            Assert.Equal(reordered, sourceName.StartsWith("waiting-reorder-", StringComparison.Ordinal));
+            string prefix = waking ? "waking-" : "waiting-";
+            Assert.StartsWith(prefix, sourceName);
+            Assert.Equal(reordered, sourceName.StartsWith(prefix + "reorder-", StringComparison.Ordinal));
         }
         finally
         {

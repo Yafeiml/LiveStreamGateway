@@ -671,6 +671,7 @@ app.MapGet("/api/status", (HttpRequest request) =>
 
             string platformKey = (channel.Platform ?? "").ToLower();
             Globals.PlatformCookieStatuses.TryGetValue(platformKey, out var cookieStatus);
+            var performance = Globals.StreamManager?.GetYouTubePerformance(channel.Id);
 
             channelStatusList.Add(new
             {
@@ -682,6 +683,10 @@ app.MapGet("/api/status", (HttpRequest request) =>
                 quality = string.IsNullOrEmpty(channel.Quality) ? "OD" : channel.Quality,
                 actualQuality = isStreaming && platformKey == "youtube"
                     ? Globals.StreamManager?.GetYouTubeOutputQuality(channel.Id) : null,
+                performanceFallback = performance?.Active ?? false,
+                performanceFallbackReason = performance?.Reason,
+                autoSleep = channel.AutoSleep,
+                autoSleepEnabled = StreamManagerService.IsAutoSleepChannel(channel),
                 cookieProfileKey = channel.CookieProfileKey ?? "",
                 enable = channel.Enable,
                 statusMessage = status?.Message ?? "未知",
@@ -736,6 +741,7 @@ app.MapGet("/api/config", () =>
             url = channel.Url,
             titleFilter = channel.TitleFilter,
             quality = channel.Quality,
+            autoSleep = channel.AutoSleep,
             cookieProfileKey = channel.CookieProfileKey ?? "",
             enable = channel.Enable
         }).ToArray();
@@ -850,6 +856,7 @@ app.MapPost("/api/channels", async (ChannelConfig newChannel, bool? createOnly) 
             existing.TitleFilter = newChannel.TitleFilter;
             existing.CookieProfileKey = platform;
             existing.Enable = newChannel.Enable;
+            existing.AutoSleep = newChannel.AutoSleep;
         }
         else
         {
@@ -1168,19 +1175,15 @@ async Task<IResult> ServeHlsManifest(string channelId, HttpContext ctx)
     bool onDemand;
     lock (Globals.ConfigLock)
     {
-        if (!Globals.Config.Channels.Any(c => c.Id == channelId && c.Enable))
+        var channel = Globals.Config.Channels.FirstOrDefault(c => c.Id == channelId && c.Enable);
+        if (channel == null)
             return Results.NotFound();
-        onDemand = string.Equals(Globals.Config.StreamingMode, "OnDemand", StringComparison.OrdinalIgnoreCase);
+        onDemand = StreamManagerService.IsAutoSleepChannel(channel);
     }
 
     var metrics = Globals.Metrics.GetOrAdd(channelId, _ => new ChannelMetrics());
     metrics.M3u8RefreshCount++;
-    if (onDemand)
-    {
-        var now = DateTime.UtcNow;
-        Globals.LastClientAccessTime[channelId] = now;
-        metrics.LastClientAccess = now;
-    }
+    metrics.LastClientAccess = DateTime.UtcNow;
     string? playlist = Globals.StreamManager is { } manager
         ? await manager.OpenPlaybackAsync(channelId, onDemand, ctx.RequestAborted) : null;
 
@@ -1219,17 +1222,14 @@ IResult ServeHlsSegment(string channelId, string fileName, HttpContext ctx)
 
     string sourceName = fileName + ".ts";
     long clockOffset = 0;
-    if (fileName.StartsWith("clock-", StringComparison.Ordinal) || fileName.StartsWith("retry-", StringComparison.Ordinal) ||
-        fileName.StartsWith("waiting-", StringComparison.Ordinal))
+    if (fileName.StartsWith("clock-", StringComparison.Ordinal) || RetryMedia.TryReadPrefix(fileName, out _, out _))
     {
         if (Globals.StreamManager is not { } manager ||
             !manager.TryGetPublishedSegment(channelId, fileName + ".ts", out sourceName, out clockOffset))
             return Results.NotFound();
     }
-    bool waiting = sourceName.StartsWith("waiting-", StringComparison.Ordinal);
-    if (waiting || sourceName.StartsWith("retry-", StringComparison.Ordinal))
+    if (RetryMedia.TryReadPrefix(sourceName, out var slate, out int prefixLength))
     {
-        int prefixLength = waiting ? "waiting-".Length : "retry-".Length;
         ReadOnlySpan<char> slotText = sourceName.AsSpan(prefixLength..^3);
         bool hevc = slotText.StartsWith("hevc-", StringComparison.Ordinal);
         bool reorder = slotText.StartsWith("reorder-", StringComparison.Ordinal);
@@ -1237,7 +1237,7 @@ IResult ServeHlsSegment(string channelId, string fileName, HttpContext ctx)
         if (reorder) slotText = slotText["reorder-".Length..];
         if (!long.TryParse(slotText, NumberStyles.None, CultureInfo.InvariantCulture, out long slot))
             return Results.NotFound();
-        var bytes = RetryMedia.GetSegment(slot, hevc, waiting, reorder);
+        var bytes = RetryMedia.GetSegment(slot, hevc, slate, reorder);
         if (clockOffset != 0) TimedTransportStream.Shift(bytes, clockOffset);
         return Results.Bytes(bytes, "video/mp2t");
     }
@@ -1446,12 +1446,13 @@ static async Task<bool> LoadConfigAsync()
             Globals.ChannelStatuses.Clear();
             foreach (var channel in Globals.Config.Channels)
             {
+                bool sleeping = channel.Enable && StreamManagerService.IsAutoSleepChannel(channel);
                 Globals.ChannelStatuses.Add(new ChannelStatus 
                 { 
                     Id = channel.Id, 
                     Name = channel.Name,
-                    Message = channel.Enable ? "检测中..." : "已禁用",
-                    State = channel.Enable ? ChannelState.Checking : ChannelState.Disabled,
+                    Message = sleeping ? "休眠中" : channel.Enable ? "检测中..." : "已禁用",
+                    State = sleeping ? ChannelState.Sleeping : channel.Enable ? ChannelState.Checking : ChannelState.Disabled,
                     Color = ConsoleColor.DarkGray
                 });
             }
@@ -1676,6 +1677,7 @@ static IResult BuildHealthResult()
                     streaming++;
                     break;
                 case ChannelState.Ready:
+                case ChannelState.Sleeping:
                 case ChannelState.Offline:
                 case ChannelState.Ended:
                     idle++;
@@ -1890,7 +1892,8 @@ public enum ChannelState
     /// <summary>等待平台首次确认频道是否开播</summary>
     Checking,
     /// <summary>此固定场次已经结束。</summary>
-    Ended
+    Ended,
+    Sleeping
 }
 
 public class AppConfig
@@ -1934,6 +1937,7 @@ public class ChannelConfig
     public string Cookies { get; set; } = string.Empty;
     public string? CookieProfileKey { get; set; }
     public bool Enable { get; set; } = true;
+    public bool AutoSleep { get; set; } = false;
 }
 
 public sealed class ChannelOrderRequest
@@ -2765,9 +2769,12 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
 
     public StreamManagerService() : this(CreateHuyaProbeClient()) { }
 
-    internal StreamManagerService(HttpClient huyaProbeClient)
+    internal StreamManagerService(HttpClient huyaProbeClient,
+        Func<ChannelConfig, CancellationToken, Task<YouTubeLiveSource>>? resolveYouTube = null)
     {
         _huyaProbeClient = huyaProbeClient;
+        _resolveYouTube = resolveYouTube ?? ((channel, token) =>
+            YouTubeExtractor.ResolveAsync(channel.Url, channel.Quality, channel.Cookies, token, channel.TitleFilter));
         Globals.StreamManager = this;
     }
 
@@ -2867,6 +2874,8 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
         try
         {
             ResetProbeBackoff(id);
+            ResetYouTubeSource(id);
+            _sleepVerdicts.TryRemove(id, out _);
             _automaticRetryNotBefore.TryRemove(id, out _);
             if (!reopen) return;
             if (_sessions.ContainsKey(id)) await StopSessionAsync(id);
@@ -2949,7 +2958,12 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
                 return;
 
             if (string.Equals(channel.Platform, "youtube", StringComparison.OrdinalIgnoreCase))
+            {
                 ResetProbeBackoff(channelId);
+                ResetYouTubeSource(channelId);
+            }
+            _sleepVerdicts.TryRemove(channelId, out _);
+            if (IsAutoSleepChannel(channel)) RecordDemand(channelId, prewarm: true);
             _pendingMediaRecoveries.TryRemove(channelId, out _);
             _recentMediaFaults.TryRemove(channelId, out _);
             _automaticRetryNotBefore.TryRemove(channelId, out _);
@@ -2999,6 +3013,10 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
     /// <summary>删除频道时调用：停止会话并清理目录和缓存</summary>
     public async Task StopAndCleanChannelAsync(string channelId)
     {
+        await CancelDemandStartAsync(channelId);
+        ResetYouTubeSource(channelId);
+        _sleepVerdicts.TryRemove(channelId, out _);
+        _unconfirmedDemand.TryRemove(channelId, out _);
         _playback.TryRemove(channelId, out _);
         await StopSessionAsync(channelId);
         Globals.CancelContinuityRecovery(channelId, clearDegraded: true);
@@ -3306,22 +3324,16 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
             return;
         }
 
-        // OnDemand 模式：预热指定频道
-        string initMode;
-        lock (Globals.ConfigLock) { initMode = Globals.Config.StreamingMode; }
-        if (string.Equals(initMode, "OnDemand", StringComparison.OrdinalIgnoreCase))
+        lock (Globals.ConfigLock)
         {
-            List<string> prewarm;
-            lock (Globals.ConfigLock) { prewarm = [.. Globals.Config.PrewarmEnabledChannels]; }
-            foreach (var pwId in prewarm)
+            foreach (var ch in Globals.Config.Channels.Where(c => c.Enable && IsAutoSleepChannel(c)))
             {
-                List<ChannelConfig> channels;
-                lock (Globals.ConfigLock) { channels = [.. Globals.Config.Channels]; }
-                var ch = channels.FirstOrDefault(c => c.Id == pwId && c.Enable);
-                if (ch != null)
+                if (Globals.Config.PrewarmEnabledChannels.Contains(ch.Id))
+                    RecordDemand(ch.Id, prewarm: true);
+                else if (File.Exists(TimelineCheckpointPath(ch.Id)))
                 {
-                    var st = Globals.ChannelStatuses.FirstOrDefault(s => s.Id == pwId);
-                    if (st != null) await StartSingleChannelAsync(ch, st, stoppingToken);
+                    lock (_demandLock)
+                        if (!HasDemand(ch.Id, Globals.Config.IdleTimeoutSeconds)) ResetSleepingPlayback(ch.Id);
                 }
             }
         }
@@ -3334,21 +3346,18 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
                 _lastCookieCheckTime = DateTime.UtcNow;
                 _ = Task.Run(async () =>
                 {
-                    try { await Globals.CheckAllPlatformCookiesAsync(); }
-                    catch (Exception ex) { Console.WriteLine($"[Cookie巡检异常] {ex.Message}"); }
+                    try { await CheckActivePlatformCookiesAsync(); }
+                    catch (Exception) { Console.WriteLine("[Cookie巡检异常] 平台状态暂不可用"); }
                 }, stoppingToken);
             }
 
             List<ChannelConfig> currentChannels;
-            string streamingMode;
             lock (Globals.ConfigLock)
             {
                 currentChannels = Globals.Config.Channels.Select(SnapshotChannel).ToList();
-                streamingMode = Globals.Config.StreamingMode;
             }
 
             var currentChannelIds = currentChannels.Select(c => c.Id).ToHashSet();
-            bool isOnDemand = string.Equals(streamingMode, "OnDemand", StringComparison.OrdinalIgnoreCase);
 
             // ---- 清理已被删除频道的会话 ----
             foreach (var runningId in _sessions.Keys.ToArray())
@@ -3387,7 +3396,6 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
                 Globals.ExpireContinuityRecovery(
                     channel.Id,
                     TimeSpan.FromSeconds(Globals.MEDIA_CONTINUITY_DEGRADED_SECONDS));
-                CleanupOldHlsArtifacts(Path.Combine(Globals.HLS_FULL_PATH, channel.Id));
 
                 bool hasSession = _sessions.TryGetValue(channel.Id, out var session);
                 if (hasSession) ReleaseIdleCompatibility(channel.Id, session!);
@@ -3395,6 +3403,7 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
                 // -- 频道已禁用 --
                 if (!channel.Enable)
                 {
+                    ForgetDemand(channel.Id);
                     _playback.TryRemove(channel.Id, out _);
                     Globals.CancelContinuityRecovery(channel.Id, clearDegraded: true);
                     if (hasSession)
@@ -3410,33 +3419,11 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
                     continue;
                 }
 
-                // -- OnDemand 模式：检查是否超过空闲超时 --
-                bool hasViewer = isOnDemand && HasRecentClient(channel.Id, idleTimeoutSeconds);
-                if (isOnDemand && !hasViewer && (hasSession || HasActivePlayback(channel.Id)))
-                {
-                    await StopIdlePlaybackAsync(channel.Id, idleTimeoutSeconds, stoppingToken);
-                    continue;
-                }
-
-                // -- OnDemand 模式且无推流会话：轻量探测主播开播状态（已开播/未开播）--
-                bool resumeForViewer = hasViewer && HasRecentPlaybackViewer(channel.Id);
-                if (isOnDemand && !hasSession && !resumeForViewer)
-                {
-                    var currentState = Globals.GetState(channel.Id);
-                    if (currentState is ChannelState.Ready or ChannelState.Offline or ChannelState.Disabled)
-                        Globals.CancelContinuityRecovery(channel.Id, clearDegraded: true);
-                    if (currentState != ChannelState.Starting && currentState != ChannelState.Restarting)
-                    {
-                        if (!HasRecentProbe(channel.Id))
-                        {
-                            await ProbeIdleChannelAsync(channel, status, stoppingToken);
-                        }
-                    }
-                    continue;
-                }
+                if (await HandleDemandAsync(channel, status.State, hasSession, idleTimeoutSeconds, stoppingToken)) continue;
+                CleanupOldHlsArtifacts(Path.Combine(Globals.HLS_FULL_PATH, channel.Id));
 
                 // 常驻频道和仍有人观看重试画面的按需频道都由后台恢复。
-                if (!hasSession && (!isOnDemand || resumeForViewer))
+                if (!hasSession)
                 {
                     var currentState = Globals.GetState(channel.Id);
                     var metrics = Globals.Metrics.GetOrAdd(channel.Id, _ => new ChannelMetrics());
@@ -3488,6 +3475,13 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
                             }
                             else
                             {
+                                if (session.IsYouTube)
+                                {
+                                    session.PublishedYouTubeMedia = true;
+                                    if (MeasureYouTubeThroughput(channel, session) &&
+                                        await TryRecoverChannelAsync(channel, session, "low-throughput", stoppingToken))
+                                        continue;
+                                }
                                 Globals.UpdateStatus(channel.Id, "推流中", ConsoleColor.Green);
                                 Globals.UpdateState(channel.Id, ChannelState.Streaming);
                                 _probeSchedule.ClearFailures(channel.Id);
@@ -3532,12 +3526,14 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
 
     internal async Task<string?> OpenPlaybackAsync(string channelId, bool onDemand, CancellationToken token)
     {
+        if (onDemand) return OpenDemandPlayback(channelId);
+        Globals.LastClientAccessTime[channelId] = DateTime.UtcNow;
         string? Read(ChannelState state) => state == ChannelState.Ended ? ReadEndedPlayback(channelId) : ReadPlaybackManifest(channelId,
             confirmedOffline: state == ChannelState.Offline, sourceError: state == ChannelState.Error);
 
         var state = Globals.GetState(channelId);
         var manifest = Read(state);
-        if (manifest != null || state == ChannelState.Ended || (!onDemand && state is not (ChannelState.Checking or ChannelState.Disabled or ChannelState.Starting)))
+        if (manifest != null || state is not (ChannelState.Checking or ChannelState.Disabled or ChannelState.Starting))
             return manifest;
 
         // The first lookup can legitimately establish an offline waiting stream without starting FFmpeg.
@@ -3684,56 +3680,39 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
 
     private async Task StopIdlePlaybackAsync(string channelId, int idleTimeoutSeconds, CancellationToken token)
     {
-        var gate = _startupLocks.GetOrAdd(channelId, _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync(token);
-        try
+        lock (_demandLock)
         {
-            if (HasRecentClient(channelId, idleTimeoutSeconds)) return;
-            EndPlayback(channelId);
-            if (!_sessions.ContainsKey(channelId)) return;
-            Globals.CancelContinuityRecovery(channelId, clearDegraded: true);
-            Globals.UpdateStatus(channelId, "已开播", ConsoleColor.Cyan);
-            Globals.UpdateState(channelId, ChannelState.Ready);
-            _probeSchedule.ClearFailures(channelId);
-            await StopSessionAsync(channelId);
+            if (!HasDemand(channelId, idleTimeoutSeconds) && _demandStarts.TryGetValue(channelId, out var job))
+                job.Cancellation.Cancel();
         }
-        finally { gate.Release(); }
-    }
-
-    private async Task ProbeIdleChannelAsync(ChannelConfig channel, ChannelStatus status, CancellationToken token)
-    {
-        var gate = _startupLocks.GetOrAdd(channel.Id, _ => new SemaphoreSlim(1, 1));
-        if (!gate.Wait(0)) return;
+        var gate = _startupLocks.GetOrAdd(channelId, _ => new SemaphoreSlim(1, 1));
+        if (token.IsCancellationRequested || !gate.Wait(0)) return;
         try
         {
-            if (_sessions.ContainsKey(channel.Id) || HasRecentProbe(channel.Id)) return;
-            var originalState = Globals.GetState(channel.Id);
-            var sourceOwner = GetEnabledChannel(channel.Id);
-            var fingerprint = SourceFingerprint(channel);
-            var (probeUrl, probeErr, _) = await GetSourceStreamUrlAsync(channel, token);
-            if (token.IsCancellationRequested || originalState != Globals.GetState(channel.Id) ||
-                !CanPublishSourceLookup(status, sourceOwner, fingerprint)) return;
-            bool isOfflineResult = IsOfflineResult(probeErr);
-            Globals.RecordProbe(channel.Id, isOfflineResult);
-            if (!string.IsNullOrEmpty(probeUrl))
+            var channel = GetEnabledChannel(channelId);
+            if (channel == null || !IsAutoSleepChannel(channel) || HasDemand(channelId, idleTimeoutSeconds)) return;
+            await StopSessionAsync(channelId);
+            lock (_demandLock)
             {
-                _probeSchedule.Record(channel, ChannelState.Ready, DateTime.UtcNow);
-                Globals.UpdateState(channel.Id, ChannelState.Ready);
-                Globals.UpdateStatus(channel.Id, "已开播", ConsoleColor.Cyan);
-                status.RetryCount = 0;
+                if (HasDemand(channelId, idleTimeoutSeconds)) { NotifyConfigChanged(); return; }
+                ForgetDemand(channelId);
+                lock (Globals.StatusLock)
+                {
+                    var status = Globals.ChannelStatuses.Find(s => s.Id == channelId);
+                    if (status == null) return;
+                    if (ShouldDelaySourceRetry(channelId, status.State))
+                        _sleepVerdicts[channelId] = (status.State, status.Message, status.Color);
+                    Globals.UpdateState(channelId, ChannelState.Sleeping);
+                    Globals.UpdateStatus(channelId, "休眠中", ConsoleColor.DarkGray);
+                }
+                ResetSleepingPlayback(channelId);
             }
-            else if (isOfflineResult)
-            {
-                var (closedState, message) = ClosedSourceStatus(probeErr);
-                _probeSchedule.Record(channel, closedState, DateTime.UtcNow);
-                Globals.UpdateState(channel.Id, closedState);
-                Globals.UpdateStatus(channel.Id, message, ConsoleColor.DarkYellow);
-                status.RetryCount = 0;
-            }
-            else
-            {
-                ReportSourceError(channel, probeErr, incrementRetry: false);
-            }
+            _pendingMediaRecoveries.TryRemove(channelId, out _);
+            _recentMediaFaults.TryRemove(channelId, out _);
+            _automaticRetryNotBefore.TryRemove(channelId, out _);
+            _automaticRecoveryBudgets.TryRemove(channelId, out _);
+            ResetYouTubeSource(channelId);
+            Globals.CancelContinuityRecovery(channelId, clearDegraded: true);
         }
         finally { gate.Release(); }
     }
@@ -3802,11 +3781,28 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
         try
         {
             if (IsChannelSessionRunning(channel.Id)) return;
+            var configured = GetEnabledChannel(channel.Id);
+            if (configured == null) return;
+            if (IsAutoSleepChannel(configured))
+            {
+                if (!HasDemand(channel.Id, Globals.Config.IdleTimeoutSeconds) || ct.IsCancellationRequested) return;
+                if (status.State == ChannelState.Sleeping &&
+                    _sleepVerdicts.TryRemove(channel.Id, out var prior) && ShouldDelaySourceRetry(channel.Id, prior.State))
+                {
+                    Globals.UpdateState(channel.Id, prior.State);
+                    Globals.UpdateStatus(channel.Id, prior.Message, prior.Color);
+                }
+            }
             if (ShouldDelaySourceRetry(channel.Id, status.State)) return;
             if (_automaticRetryNotBefore.TryGetValue(channel.Id, out var retryAt) && retryAt > DateTime.UtcNow)
                 return;
             if (_sessions.ContainsKey(channel.Id))
                 await StopSessionAsync(channel.Id);
+            if (IsAutoSleepChannel(channel))
+            {
+                Globals.UpdateState(channel.Id, ChannelState.Starting);
+                Globals.UpdateStatus(channel.Id, "正在唤醒", ConsoleColor.Cyan);
+            }
             await StartSingleChannelCoreAsync(channel, status, ct);
         }
         finally
@@ -3847,7 +3843,8 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
         string fingerprint = expectedFingerprint ?? SourceFingerprint(channel);
         var (sourceStreamUrl, error, youtube) = await GetSourceStreamUrlAsync(channel, ct, preparePlayback: true);
         // A player leaving during YouTube discovery is not an upstream failure for other viewers.
-        if (ct.IsCancellationRequested && string.Equals(channel.Platform, "youtube", StringComparison.OrdinalIgnoreCase))
+        if (ct.IsCancellationRequested && (IsAutoSleepChannel(channel) ||
+            string.Equals(channel.Platform, "youtube", StringComparison.OrdinalIgnoreCase)))
         {
             if (CanPublishSourceLookup(status, sourceOwner, fingerprint) &&
                 status.State is ChannelState.Starting or ChannelState.Restarting)
@@ -3866,6 +3863,7 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
         {
             if (isOfflineResult)
             {
+                ResetYouTubeSource(channel.Id);
                 var closed = ClosedSourceStatus(error);
                 status.RetryCount = 0;
                 _probeSchedule.Record(channel, closed.State, DateTime.UtcNow);
@@ -3905,6 +3903,8 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
             // 源解析期间可能已点击退出。创建和发布会话必须与关闭封口互斥。
             if (_stopping || ct.IsCancellationRequested) return;
             if (!CanPublishSourceLookup(status, sourceOwner, fingerprint)) return;
+            if (sourceOwner != null && IsAutoSleepChannel(sourceOwner) &&
+                !HasDemand(channel.Id, Globals.Config.IdleTimeoutSeconds)) return;
             string sessionId = Guid.NewGuid().ToString("N");
             long generation = 0;
             if (string.Equals(channel.Platform, "huya", StringComparison.OrdinalIgnoreCase) &&
@@ -3949,6 +3949,7 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
                 Globals.CancelContinuityRecovery(channel.Id, clearDegraded: false);
                 Globals.RecordError(channel.Id);
                 _probeSchedule.Record(channel, ChannelState.Error, DateTime.UtcNow);
+                if (youtube?.Reused == true) ResetYouTubeSource(channel.Id);
                 LogLifecycle(channel.Id, "start-failed", "reason=ffmpeg-process");
                 Globals.UpdateStatus(channel.Id, "FFmpeg 进程启动失败", ConsoleColor.Red);
                 Globals.UpdateState(channel.Id, ChannelState.Error);
@@ -3963,12 +3964,14 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
         {
             if (string.Equals(channel.Platform, "youtube", StringComparison.OrdinalIgnoreCase))
             {
-                var source = await YouTubeExtractor.ResolveAsync(channel.Url, channel.Quality, channel.Cookies, ct, channel.TitleFilter);
-                if (preparePlayback && source.Video.LiveFragments)
+                var source = preparePlayback ? await OpenYouTubeSourceAsync(channel, ct)
+                    : await _resolveYouTube(channel, ct);
+                if (preparePlayback)
                 {
-                    var available = await YouTubeLiveInput.PrepareAsync(source, ct);
-                    LogLifecycle(channel.Id, "youtube-input", $"selected={source.Quality} usable={available.Quality}");
-                    source = available;
+                    string transport = source.FragmentInput != null ? "fragments" :
+                        source.Video.RepresentationId != null ? "dash" : "hls";
+                    LogHuyaEvent(channel.Id, "youtube-input",
+                        $"quality={source.Quality} transport={transport} metadata={(source.Reused ? "cached" : "fresh")}");
                 }
                 if (preparePlayback && !YouTubeFfmpeg.CanCopyVideo(source.Video.Codec) && FFMPEG_EXE_PATH != null)
                     await Task.Run(() => YouTubeFfmpeg.WarmUp(FFMPEG_EXE_PATH, source), ct);
@@ -4084,7 +4087,8 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
                 return null;
             }
             return new StreamingSession(channelId, process, logFilePath, EnqueueMediaFault, sessionId, routeGeneration,
-                youtube: youtube != null, inputLease: fragmentInput, retryHuyaSegments: retryHuyaSegments, isHuyaFlv: isHuyaFlv);
+                youtube: youtube != null, inputLease: fragmentInput, retryHuyaSegments: retryHuyaSegments, isHuyaFlv: isHuyaFlv,
+                reusedYouTubeSource: youtube?.Reused == true, transcodeYouTube: youtube != null && !YouTubeFfmpeg.CanCopyVideo(youtube.Video.Codec));
         }
         catch
         {
@@ -4142,6 +4146,7 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
 
     private async Task StopSessionsCoreAsync()
     {
+        var demandStarts = StopDemandStartsAsync();
         FlushPlaybackCheckpoints();
         _huyaProbeStop.Cancel();
         var probes = _allHuyaProbeJobs.Values.ToArray();
@@ -4157,6 +4162,7 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
         Task[] pending;
         lock (_sessionLifecycleLock) pending = _pendingSessionDisposals.ToArray();
         await Task.WhenAll(pending).ConfigureAwait(false);
+        await demandStarts.ConfigureAwait(false);
     }
 }
 
@@ -4542,7 +4548,12 @@ public sealed class StreamingSession : IAsyncDisposable
     public long RouteGeneration { get; }
     public string LogFilePath { get; }
     private readonly IDisposable? _inputLease;
-    internal bool YouTubeSourceExpired => _inputLease is YouTubeLiveInput { SourceExpired: true };
+    private volatile bool _youtubeHttpDenied;
+    internal bool YouTubeSourceExpired => _youtubeHttpDenied || _inputLease is YouTubeLiveInput { SourceExpired: true };
+    internal bool ReusedYouTubeSource { get; }
+    internal bool PublishedYouTubeMedia { get; set; }
+    internal bool IsYouTube => _outputQuality != null;
+    internal YouTubePerformanceGuard? YouTubePerformance { get; }
     internal bool IsHuyaFlv { get; }
     public Process Process { get; }
     public int ProcessId => _processId;
@@ -4570,13 +4581,15 @@ public sealed class StreamingSession : IAsyncDisposable
         Action<MediaFaultSignal> faultSink,
         string? sessionId = null,
         long routeGeneration = 0, bool youtube = false, IDisposable? inputLease = null, bool retryHuyaSegments = false,
-        bool isHuyaFlv = false)
+        bool isHuyaFlv = false, bool reusedYouTubeSource = false, bool transcodeYouTube = false)
     {
         ChannelId = channelId;
         if (sessionId != null) SessionId = sessionId;
         RouteGeneration = routeGeneration;
         _inputLease = inputLease;
         IsHuyaFlv = isHuyaFlv;
+        ReusedYouTubeSource = reusedYouTubeSource;
+        YouTubePerformance = transcodeYouTube ? new() : null;
         _transportFaultParser = new(retryHuyaSegments);
         _outputQuality = youtube ? new() : null;
         Process = process;
@@ -4611,6 +4624,8 @@ public sealed class StreamingSession : IAsyncDisposable
                 {
                     line = YouTubeFfmpeg.SafeDiagnostic(line);
                     if (line == null) continue;
+                    if (inspectMediaFaults && YouTubeFfmpeg.IsAccessDeniedDiagnostic(line))
+                        _youtubeHttpDenied = true;
                 }
 
                 // 回调只做无阻塞入队；严禁在 reader 内停止当前会话，否则 DisposeAsync 会等待自身。

@@ -15,9 +15,10 @@ public sealed partial class HuyaRecoveryIntegrationTests
     private static readonly DateTime Clock = new(2026, 11, 13, 12, 0, 0, DateTimeKind.Utc);
 
     [Fact]
-    public async Task IdleStopRechecksViewerAfterConcurrentTuneIn()
+    public async Task IdleCheckSkipsBusyStartupGateWithoutHoldingUpOtherChannels()
     {
         await using var scope = new RecoveryTestScope();
+        scope.Channel.AutoSleep = true;
         var session = scope.InstallSentinelSession("viewer", DateTime.UtcNow);
         var gate = PrivateDictionary<SemaphoreSlim>(scope.Service, "_startupLocks")
             .GetOrAdd(scope.Channel.Id, _ => new(1, 1));
@@ -27,7 +28,7 @@ public sealed partial class HuyaRecoveryIntegrationTests
         {
             stop = (Task)PrivateMethod("StopIdlePlaybackAsync").Invoke(scope.Service,
                 [scope.Channel.Id, 60, TestContext.Current.CancellationToken])!;
-            Assert.False(stop.IsCompleted);
+            Assert.True(stop.IsCompletedSuccessfully);
             Globals.LastClientAccessTime[scope.Channel.Id] = DateTime.UtcNow;
         }
         finally { gate.Release(); }
@@ -35,79 +36,148 @@ public sealed partial class HuyaRecoveryIntegrationTests
         Assert.Same(session, GetSessions(scope.Service)[scope.Channel.Id]);
     }
 
-    [Fact]
-    public async Task DelayedOfflineProbeCannotEndChannelThatTunedInMeanwhile()
+    private static async Task WaitForVerdictAsync(ChannelStatus status, ChannelState expected, CancellationToken ct)
     {
-        await using var scope = new RecoveryTestScope();
-        var probe = (Task)PrivateMethod("ProbeIdleChannelAsync").Invoke(scope.Service,
-            [scope.Channel, scope.Status, TestContext.Current.CancellationToken])!;
-        await scope.Extractor.Entered.WaitAsync(TestTimeout, TestContext.Current.CancellationToken);
-        Globals.LastClientAccessTime[scope.Channel.Id] = DateTime.UtcNow;
-        Globals.UpdateState(scope.Channel.Id, ChannelState.Starting);
-        scope.Extractor.ReportOffline();
-        await probe.WaitAsync(TestTimeout, TestContext.Current.CancellationToken);
-        Assert.Equal(ChannelState.Starting, Globals.GetState(scope.Channel.Id));
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(TestTimeout);
+        while (Globals.GetState(status.Id) != expected) await Task.Delay(10, limit.Token);
     }
 
     [Theory]
-    [InlineData(true)]
     [InlineData(false)]
-    public async Task FirstViewersShareOneLookupAndReceiveTheConfirmedOfflineStream(bool onDemand)
+    [InlineData(true)]
+    public async Task SleepingChannelReturnsWakingWhileOneSharedLookupIsBlocked(bool globalOnDemand)
+    {
+        await using var scope = new RecoveryTestScope();
+        if (globalOnDemand) scope.EnableOnDemandWithActiveViewer();
+        else scope.Channel.AutoSleep = true;
+        Globals.UpdateState(scope.Channel.Id, ChannelState.Sleeping);
+        var token = TestContext.Current.CancellationToken;
+        var viewers = Enumerable.Range(0, 8)
+            .Select(_ => scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, token)).ToArray();
+        var manifests = await Task.WhenAll(viewers).WaitAsync(TestTimeout, token);
+        Assert.All(manifests, m => Assert.Contains("waking-", m));
+        await scope.Extractor.Entered.WaitAsync(TestTimeout, token);
+        Assert.Equal(1, scope.Extractor.LookupCount);
+        scope.Extractor.ReportOffline();
+        await WaitForVerdictAsync(scope.Status, ChannelState.Offline, token);
+        var next = await scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, token);
+        Assert.DoesNotContain("#EXT-X-ENDLIST", next);
+        Assert.Empty(GetSessions(scope.Service));
+        Assert.Equal(1, scope.Extractor.LookupCount);
+    }
+
+    [Fact]
+    public async Task AlwaysOnFirstViewersShareOneLookupAndReceiveTheConfirmedOfflineStream()
     {
         await using var scope = new RecoveryTestScope();
         var token = TestContext.Current.CancellationToken;
         Globals.UpdateState(scope.Channel.Id, ChannelState.Checking);
-        Assert.Null(scope.Service.ReadPlaybackManifest(scope.Channel.Id));
-
-        var first = scope.Service.OpenPlaybackAsync(scope.Channel.Id, onDemand, token);
+        var first = scope.Service.OpenPlaybackAsync(scope.Channel.Id, false, token);
         await scope.Extractor.Entered.WaitAsync(TestTimeout, token);
-        var second = scope.Service.OpenPlaybackAsync(scope.Channel.Id, onDemand, token);
+        var second = scope.Service.OpenPlaybackAsync(scope.Channel.Id, false, token);
         scope.Extractor.ReportOffline();
-
-        var playlists = await Task.WhenAll(first, second).WaitAsync(TestTimeout, token);
-        foreach (var playlist in playlists)
+        foreach (var manifest in await Task.WhenAll(first, second).WaitAsync(TestTimeout, token))
         {
-            Assert.NotNull(playlist);
-            Assert.Contains("waiting-", playlist);
-            Assert.DoesNotContain("#EXT-X-ENDLIST", playlist);
-            var file = playlist.Split('\n').First(line => line.EndsWith(".ts", StringComparison.Ordinal));
-            Assert.True(scope.Service.TryGetPublishedSegment(scope.Channel.Id, file, out var source, out _));
-            Assert.StartsWith("waiting-", source);
+            Assert.Contains("waiting-", manifest);
+            Assert.DoesNotContain("waking-", manifest);
         }
         Assert.Equal(1, scope.Extractor.LookupCount);
-        Assert.Equal(ChannelState.Offline, scope.Status.State);
         Assert.Empty(GetSessions(scope.Service));
     }
 
     [Fact]
-    public async Task ViewerJoiningIdleProbeGetsItsResultWithoutLaunchingASecondLookup()
+    public async Task AbandonedWakeSleepsEarlyAndPreservesAuthenticationBackoff()
     {
         await using var scope = new RecoveryTestScope();
         var token = TestContext.Current.CancellationToken;
-        Globals.UpdateState(scope.Channel.Id, ChannelState.Checking);
-        var probe = (Task)PrivateMethod("ProbeIdleChannelAsync").Invoke(scope.Service, [scope.Channel, scope.Status, token])!;
+        scope.Channel.AutoSleep = true;
+        Globals.UpdateState(scope.Channel.Id, ChannelState.Sleeping);
+        Assert.Contains("waking-", await scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, token));
+        // Player discovery may open the manifest twice before committing to this channel.
+        Assert.Contains("waking-", await scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, token));
         await scope.Extractor.Entered.WaitAsync(TestTimeout, token);
-        Globals.LastClientAccessTime[scope.Channel.Id] = DateTime.UtcNow;
-        var viewer = scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, token);
-        scope.Extractor.ReportOffline();
-        await probe.WaitAsync(TestTimeout, token);
-        Assert.Contains("waiting-", await viewer.WaitAsync(TestTimeout, token));
+        scope.Extractor.ReportAuthenticationError();
+        await WaitForVerdictAsync(scope.Status, ChannelState.Error, token);
+        Globals.LastClientAccessTime[scope.Channel.Id] = DateTime.UtcNow.AddSeconds(-55);
+        await ((Task)PrivateMethod("StopIdlePlaybackAsync").Invoke(scope.Service,
+            [scope.Channel.Id, 300, token])!).WaitAsync(TestTimeout, token);
+        Assert.Equal(ChannelState.Sleeping, scope.Status.State);
+        Assert.Empty(GetSessions(scope.Service));
+        Assert.Null(await scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, token));
+        Assert.Equal(ChannelState.Error, scope.Status.State);
         Assert.Equal(1, scope.Extractor.LookupCount);
     }
 
     [Fact]
-    public async Task UnknownOrAuthenticationErrorCannotCreateAnOfflineWaitingStream()
+    public async Task RepeatedPlaylistReadsKeepFullIdleLease()
     {
         await using var scope = new RecoveryTestScope();
         var token = TestContext.Current.CancellationToken;
-        Globals.UpdateState(scope.Channel.Id, ChannelState.Checking);
-        var open = scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, token);
-        await scope.Extractor.Entered.WaitAsync(TestTimeout, token);
-        scope.Extractor.ReportAuthenticationError();
-        Assert.Null(await open.WaitAsync(TestTimeout, token));
-        Assert.Equal(ChannelState.Error, scope.Status.State);
-        Assert.Null(await scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, token));
+        scope.Channel.AutoSleep = true;
+        Globals.UpdateState(scope.Channel.Id, ChannelState.Sleeping);
+        await scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, token);
+        PrivateDictionary<DateTime>(scope.Service, "_unconfirmedDemand")[scope.Channel.Id] = DateTime.UtcNow.AddSeconds(-3);
+        await scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, token);
+        scope.Extractor.ReportOffline();
+        await WaitForVerdictAsync(scope.Status, ChannelState.Offline, token);
+        Globals.LastClientAccessTime[scope.Channel.Id] = DateTime.UtcNow.AddSeconds(-55);
+        async Task ReconcileIdle() => await (Task)PrivateMethod("StopIdlePlaybackAsync").Invoke(
+            scope.Service, [scope.Channel.Id, 300, token])!;
+        await ReconcileIdle();
+        Assert.Equal(ChannelState.Offline, scope.Status.State);
+        Globals.LastClientAccessTime[scope.Channel.Id] = DateTime.UtcNow.AddSeconds(-305);
+        await ReconcileIdle();
+        Assert.Equal(ChannelState.Sleeping, scope.Status.State);
         Assert.Equal(1, scope.Extractor.LookupCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NoAudienceSkipsSourceDiscoveryAcrossSchedulerPasses(bool globalOnDemand)
+    {
+        await using var scope = new RecoveryTestScope();
+        var token = TestContext.Current.CancellationToken;
+        if (globalOnDemand)
+        {
+            scope.EnableOnDemandWithActiveViewer();
+            Globals.LastClientAccessTime.TryRemove(scope.Channel.Id, out _);
+        }
+        else scope.Channel.AutoSleep = true;
+        for (int i = 0; i < 3; i++)
+            Assert.True(await scope.Service.HandleDemandAsync(scope.Channel, scope.Status.State, false, 300, token));
+        Assert.Equal(ChannelState.Sleeping, scope.Status.State);
+        Assert.Equal(0, scope.Extractor.LookupCount);
+        Assert.Empty(GetSessions(scope.Service));
+    }
+
+    [Fact]
+    public async Task PrewarmedChannelUsesTheFullIdleTimeoutWithoutAViewer()
+    {
+        await using var scope = new RecoveryTestScope();
+        scope.Channel.AutoSleep = true;
+        var token = TestContext.Current.CancellationToken;
+        PrivateMethod("RecordDemand").Invoke(scope.Service, [scope.Channel.Id, true]);
+        scope.Extractor.ReportOffline();
+        Assert.True(await scope.Service.HandleDemandAsync(scope.Channel, scope.Status.State, false, 300, token));
+        await WaitForVerdictAsync(scope.Status, ChannelState.Offline, token);
+        Globals.LastClientAccessTime[scope.Channel.Id] = DateTime.UtcNow.AddSeconds(-60);
+        await scope.Service.HandleDemandAsync(scope.Channel, scope.Status.State, false, 300, token);
+        Assert.Equal(ChannelState.Offline, scope.Status.State);
+        Globals.LastClientAccessTime[scope.Channel.Id] = DateTime.UtcNow.AddSeconds(-310);
+        await scope.Service.HandleDemandAsync(scope.Channel, scope.Status.State, false, 300, token);
+        Assert.Equal(ChannelState.Sleeping, scope.Status.State);
+        Assert.Equal(1, scope.Extractor.LookupCount);
+    }
+
+    [Fact]
+    public void LegacyChannelConfigurationDefaultsToAlwaysOn()
+    {
+        var config = System.Text.Json.JsonSerializer.Deserialize<AppConfig>("""{"Channels":[{"Id":"old"}]}""")!;
+        Assert.Equal("AlwaysOn", config.StreamingMode);
+        Assert.False(Assert.Single(config.Channels).AutoSleep);
+        Assert.Equal(300, config.IdleTimeoutSeconds);
     }
 
     [Theory]
@@ -118,8 +188,9 @@ public sealed partial class HuyaRecoveryIntegrationTests
     public async Task OldOfflineLookupCannotPublishWaitingForChangedChannel(string change)
     {
         await using var scope = new RecoveryTestScope();
+        Globals.UpdateState(scope.Channel.Id, ChannelState.Checking);
         var token = TestContext.Current.CancellationToken;
-        var open = scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, token);
+        var open = scope.Service.OpenPlaybackAsync(scope.Channel.Id, false, token);
         await scope.Extractor.Entered.WaitAsync(TestTimeout, token);
         if (change == "recreated")
         {
@@ -165,9 +236,11 @@ public sealed partial class HuyaRecoveryIntegrationTests
         }
         else
             Globals.UpdateState(scope.Channel.Id, ChannelState.Disabled); // enabled again before next poll
+        scope.Channel.AutoSleep = onDemand;
         scope.Extractor.ReportOffline();
         string? manifest = await scope.Service.OpenPlaybackAsync(scope.Channel.Id, onDemand, TestContext.Current.CancellationToken);
-        Assert.Contains("waiting-", manifest);
+        Assert.Contains(onDemand ? "waking-" : "waiting-", manifest);
+        await WaitForVerdictAsync(Globals.ChannelStatuses.First(s => s.Id == scope.Channel.Id), ChannelState.Offline, TestContext.Current.CancellationToken);
         Assert.Equal(1, scope.Extractor.LookupCount);
     }
 
@@ -1151,7 +1224,8 @@ public sealed partial class HuyaRecoveryIntegrationTests
         private readonly List<StreamingSession> _sentinels = [];
         private string? _previousStreamingMode;
         private Task? _start;
-        internal RecoveryTestScope(HttpClient? probeClient = null)
+        internal RecoveryTestScope(HttpClient? probeClient = null,
+            Func<ChannelConfig, CancellationToken, Task<YouTubeLiveSource>>? resolveYouTube = null)
         {
             string id = "huya-recovery-test-" + Guid.NewGuid().ToString("N");
             Channel = new ChannelConfig
@@ -1161,7 +1235,8 @@ public sealed partial class HuyaRecoveryIntegrationTests
             };
             Status = new ChannelStatus { Id = id, Name = id, State = ChannelState.Ready };
             Extractor = new DelayedExtractor(id);
-            Service = probeClient is null ? new StreamManagerService() : new StreamManagerService(probeClient);
+            Service = probeClient == null && resolveYouTube == null ? new StreamManagerService()
+                : new StreamManagerService(probeClient ?? new HttpClient(), resolveYouTube);
             Budget = new AutomaticRecoveryBudget();
             PrivateDictionary<AutomaticRecoveryBudget>(Service, "_automaticRecoveryBudgets")[id] = Budget;
             Globals.Extractors[id] = Extractor;

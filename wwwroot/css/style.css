@@ -625,6 +625,16 @@ body.channel-drag-active * {
     border: 1px solid rgba(6, 182, 212, 0.35);
 }
 
+.status-pill.sleeping {
+    color: #b8b3ed;
+    background: rgba(137, 126, 203, 0.12);
+    border: 1px solid rgba(137, 126, 203, 0.32);
+}
+
+.status-dot-pulse.sleeping {
+    background: currentColor;
+}
+
 .status-pill.offline {
     background: rgba(245, 158, 11, 0.12);
     color: #f59e0b;
@@ -760,6 +770,21 @@ body.channel-drag-active * {
     border-top: 1px solid var(--border-color);
 }
 
+.channel-mode {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.channel-sleep-mode,
+.switch-hint {
+    color: var(--text-muted);
+    font-size: 12px;
+}
+
+.channel-sleep-mode { white-space: nowrap; }
+.switch-hint { display: block; margin-left: 52px; }
+
 .action-btns {
     display: flex;
     align-items: center;
@@ -784,6 +809,16 @@ body.channel-drag-active * {
 
 .modal-backdrop.active {
     display: flex;
+}
+
+#modal-channel .modal-card {
+    display: flex;
+    flex-direction: column;
+    max-height: calc(100dvh - 40px);
+}
+
+#form-channel {
+    overflow-y: auto;
 }
 
 .modal-card {
@@ -1105,6 +1140,11 @@ input[type="search"]:-webkit-autofill {
 
 .switch-label input:checked + .switch-slider {
     background-color: var(--success);
+}
+
+.switch-label input:focus-visible + .switch-slider {
+    outline: 2px solid var(--primary);
+    outline-offset: 3px;
 }
 
 .switch-label input:checked + .switch-slider::before {

@@ -146,6 +146,11 @@ internal static class YouTubeFfmpeg
         args.AddRange(["-i", track.Url]);
     }
 
+    internal static bool IsAccessDeniedDiagnostic(string diagnostic) =>
+        diagnostic.StartsWith("YouTube 上游 HTTP 401：", StringComparison.Ordinal) ||
+        diagnostic.StartsWith("YouTube 上游 HTTP 403：", StringComparison.Ordinal) ||
+        diagnostic.StartsWith("YouTube 上游 HTTP 410：", StringComparison.Ordinal);
+
     internal static string? SafeDiagnostic(string line)
     {
         const string resyncNotice = "Seek to desired resync point failed. Seeking to earliest point available instead.";

@@ -6,7 +6,7 @@
     <title>LiveStreamGateway - 全平台直播流聚合中继网关</title>
     <link rel="icon" type="image/x-icon" href="favicon.ico?v=2.0.0">
     <link rel="apple-touch-icon" href="app-icon.png?v=2.0.0">
-    <link rel="stylesheet" href="css/style.css?v=2.0.0">
+    <link rel="stylesheet" href="css/style.css?v=2.0.0-ondemand">
     <!-- Hls.js for live preview player -->
     <script src="https://cdn.jsdelivr.net/npm/hls.js@1.7.4/dist/hls.min.js"></script>
 </head>
@@ -316,6 +316,14 @@
                         <span class="switch-text">立即启用此频道并加入 M3U 调谐器</span>
                     </label>
                 </div>
+                <div class="form-group checkbox-group">
+                    <label class="switch-label" for="channel-auto-sleep">
+                        <input type="checkbox" id="channel-auto-sleep" aria-describedby="channel-auto-sleep-hint">
+                        <span class="switch-slider"></span>
+                        <span class="switch-text">无人观看时自动休眠（按需激活）</span>
+                    </label>
+                    <small id="channel-auto-sleep-hint" class="switch-hint">空闲超时后停止推流和上游探测，打开播放时自动唤醒。</small>
+                </div>
 
                 <div class="modal-footer">
                     <button type="button" class="btn btn-secondary" onclick="closeModal('modal-channel')">取消</button>
@@ -584,6 +592,6 @@
     <!-- Toast Notification -->
     <div id="toast-container" class="toast-container"></div>
 
-    <script src="js/app.js?v=2.0.0"></script>
+    <script src="js/app.js?v=2.0.0-ondemand"></script>
 </body>
 </html>

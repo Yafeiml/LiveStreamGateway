@@ -51,7 +51,7 @@ public partial class StreamManagerService
     {
         Id = source.Id, Name = source.Name, Platform = source.Platform, Url = source.Url,
         Quality = source.Quality, Cookies = source.Cookies, CookieProfileKey = source.CookieProfileKey,
-        Enable = source.Enable, TitleFilter = source.TitleFilter
+        Enable = source.Enable, AutoSleep = source.AutoSleep, TitleFilter = source.TitleFilter
     };
 
     private HuyaChannelLineState GetHuyaLineState(ChannelConfig channel)
@@ -337,8 +337,8 @@ public partial class StreamManagerService
             lock (Globals.ConfigLock)
             {
                 var configured = Globals.Config.Channels.FirstOrDefault(item => item.Enable && item.Id == channel.Id);
-                if (string.Equals(Globals.Config.StreamingMode, "OnDemand", StringComparison.OrdinalIgnoreCase) &&
-                    !HasRecentClient(channel.Id, Globals.Config.IdleTimeoutSeconds)) return false;
+                if (configured != null && IsAutoSleepChannel(configured) &&
+                    !HasDemand(channel.Id, Globals.Config.IdleTimeoutSeconds)) return false;
                 live = configured == null ? null : SnapshotChannel(configured);
             }
             if (live == null || SourceFingerprint(live) != SourceFingerprint(channel)) return false;
@@ -357,6 +357,11 @@ public partial class StreamManagerService
                 if (evaluation.Disposition != MediaRecoveryDisposition.Recover) return false;
                 bool stalled = evaluation.Reason == "output-stalled";
                 if (TryScheduleHuyaProbe(channel, session, forceStale: stalled, onlyForProductionLoss: !stalled)) return false;
+            }
+            else if (reason == "low-throughput")
+            {
+                if (session.YouTubePerformance == null || !_youtubeSources.TryGetValue(channel.Id, out var cached) ||
+                    !cached.HasCheaperRendition(DateTime.UtcNow)) return false;
             }
             else if (routeSwitch == null && !inputUnavailable &&
                 !IsOutputStale(ReadOutputProgress(channel.Id), session, DateTime.UtcNow)) return false;
@@ -428,6 +433,8 @@ public partial class StreamManagerService
             if (signal != null)
                 await MediaDiagnostics.CaptureAsync(channel.Id, session, signal, token);
             Globals.MarkContinuityRecoveryStarted(channel.Id);
+            if (session.IsYouTube)
+                PrepareYouTubeRecovery(live, session, reason, signal, now);
             Globals.RecordRestart(channel.Id, reason);
             Globals.RecordError(channel.Id);
             LogHuyaEvent(channel.Id, "automatic-recovery",

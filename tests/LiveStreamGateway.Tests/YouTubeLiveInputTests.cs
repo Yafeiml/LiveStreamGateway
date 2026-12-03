@@ -38,6 +38,38 @@ public class YouTubeLiveInputTests
         }
     }
 
+    [Fact]
+    public async Task ReusedFragmentsGetNewLoopbackKeysAndForbiddenMediaRenewsMetadataOnce()
+    {
+        var cdn = new Cdn();
+        using var client = new HttpClient(cdn);
+        var cache = new YouTubeSourceCache("channel");
+        var ct = TestContext.Current.CancellationToken;
+        int resolutions = 0;
+        Task<YouTubeLiveSource> Resolve()
+        {
+            resolutions++;
+            cdn.RejectAudio = false;
+            return Task.FromResult(MakeSource());
+        }
+        Task<YouTubeLiveSource> Open() => cache.OpenAsync(DateTime.UtcNow, Resolve,
+            (s, reused) => YouTubeLiveInput.PrepareAsync(s, ct, client, reusingSource: reused), ct);
+        var first = await Open();
+        using var lease1 = Assert.IsType<YouTubeLiveInput>(first.FragmentInput);
+        var firstLocal = lease1.Register(first, 9898);
+        var second = await Open();
+        using var lease2 = Assert.IsType<YouTubeLiveInput>(second.FragmentInput);
+        var secondLocal = lease2.Register(second, 9898);
+        Assert.NotEqual(firstLocal.Video.Url, secondLocal.Video.Url);
+        Assert.Equal(1, resolutions);
+
+        cdn.RejectAudio = true;
+        var renewed = await Open();
+        using var lease3 = Assert.IsType<YouTubeLiveInput>(renewed.FragmentInput);
+        Assert.Equal(2, resolutions);
+        Assert.False(renewed.Reused);
+    }
+
     private sealed class ResponseFeature(MemoryStream output) : HttpResponseFeature
     {
         public override bool HasStarted => output.Length != 0;

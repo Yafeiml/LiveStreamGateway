@@ -1,5 +1,7 @@
 namespace LiveStreamGateway;
 
+internal enum PlaybackSlate { Retry, Waiting, Waking }
+
 /// <summary>Serves independently decodable parts of a pre-encoded animation with a continuous transport clock.</summary>
 internal static class RetryMedia
 {
@@ -19,6 +21,9 @@ internal static class RetryMedia
     private static readonly Cycle WaitingHevc = ReadCycle("waiting-hevc");
     private static readonly Lazy<Cycle> ReorderedAvc = new(() => ReadCycle("retry-reorder"));
     private static readonly Lazy<Cycle> ReorderedWaitingAvc = new(() => ReadCycle("waiting-reorder"));
+    private static readonly Lazy<Cycle> WakingAvc = new(() => ReadCycle("waking"));
+    private static readonly Lazy<Cycle> WakingHevc = new(() => ReadCycle("waking-hevc"));
+    private static readonly Lazy<Cycle> ReorderedWakingAvc = new(() => ReadCycle("waking-reorder"));
 
     internal static int GetDurationTicks90k(long slot)
     {
@@ -43,16 +48,37 @@ internal static class RetryMedia
 
     internal static byte[] GetSegment(long slot, bool hevc, bool waiting) => GetSegment(slot, hevc, waiting, reorder: false);
 
-    internal static byte[] GetSegment(long slot, bool hevc, bool waiting, bool reorder)
+    internal static byte[] GetSegment(long slot, bool hevc, bool waiting, bool reorder) =>
+        GetSegment(slot, hevc, waiting ? PlaybackSlate.Waiting : PlaybackSlate.Retry, reorder);
+
+    internal static bool TryReadPrefix(string name, out PlaybackSlate slate, out int length)
+    {
+        if (name.StartsWith("retry-", StringComparison.Ordinal)) slate = PlaybackSlate.Retry;
+        else if (name.StartsWith("waiting-", StringComparison.Ordinal)) slate = PlaybackSlate.Waiting;
+        else if (name.StartsWith("waking-", StringComparison.Ordinal)) slate = PlaybackSlate.Waking;
+        else
+        {
+            slate = default;
+            length = 0;
+            return false;
+        }
+        length = name.IndexOf('-') + 1;
+        return true;
+    }
+
+    internal static byte[] GetSegment(long slot, bool hevc, PlaybackSlate slate, bool reorder)
     {
         int phase = Phase(slot);
-        var cycle = (hevc, waiting, reorder) switch
+        var cycle = (slate, hevc, reorder) switch
         {
-            (true, true, _) => WaitingHevc,
-            (true, false, _) => Hevc,
-            (false, true, true) => ReorderedWaitingAvc.Value,
-            (false, false, true) => ReorderedAvc.Value,
-            (false, true, false) => WaitingAvc,
+            (PlaybackSlate.Waking, true, _) => WakingHevc.Value,
+            (PlaybackSlate.Waking, false, true) => ReorderedWakingAvc.Value,
+            (PlaybackSlate.Waking, false, false) => WakingAvc.Value,
+            (PlaybackSlate.Waiting, true, _) => WaitingHevc,
+            (PlaybackSlate.Waiting, false, true) => ReorderedWaitingAvc.Value,
+            (PlaybackSlate.Waiting, false, false) => WaitingAvc,
+            (PlaybackSlate.Retry, true, _) => Hevc,
+            (PlaybackSlate.Retry, false, true) => ReorderedAvc.Value,
             _ => Avc
         };
         byte[] result = (byte[])cycle.Parts[phase].Clone();

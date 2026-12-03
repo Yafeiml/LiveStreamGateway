@@ -1,11 +1,11 @@
-# Regenerate the interruption or offline waiting slate for one codec.
+# Regenerate a playback slate for one codec.
 param(
     [Parameter(Mandatory)] [string] $Ffmpeg,
     [Parameter(Mandatory)] [string] $WorkDirectory,
     [string] $Font = 'Microsoft YaHei',
     [ValidateSet('Avc','Hevc','AvcReorder')] [string] $Codec = 'Avc',
     [string] $Destination,
-    [ValidateSet('Retry','Waiting')] [string] $Slate = 'Retry'
+    [ValidateSet('Retry','Waiting','Waking')] [string] $Slate = 'Retry'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -16,8 +16,9 @@ $fileName = switch ($Codec) { Hevc { "$name-hevc.ts" } AvcReorder { "$name-reord
 if (!$Destination) { $Destination = Join-Path $PSScriptRoot "../assets/$fileName" }
 $destinationPath = [IO.Path]::GetFullPath($Destination)
 $events = [Collections.Generic.List[string]]::new()
-if ($Slate -eq 'Waiting') {
-    $events.Add('Dialogue: 1,0:00:00.00,0:00:17.07,Default,,0,0,0,,{\an5\pos(960,574)}频道暂未开播，开播后将自动播放')
+if ($Slate -in 'Waiting','Waking') {
+    $message = if ($Slate -eq 'Waking') { '频道正在唤醒，即将进入直播…' } else { '频道暂未开播，开播后将自动播放' }
+    $events.Add("Dialogue: 1,0:00:00.00,0:00:17.07,Default,,0,0,0,,{\an5\pos(960,574)}$message")
     # Four smooth pulses in 1024 frames. Only this fixed 28px lamp changes opacity.
     $pulse = [Text.StringBuilder]::new('\1a&HB8&')
     for ($step = 1; $step -le 64; $step++) {

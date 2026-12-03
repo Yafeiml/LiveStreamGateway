@@ -713,6 +713,8 @@ function createChannelCardHtml(ch, canReorder = true) {
     const platform = ch.platform?.toLowerCase();
     const iconKey = Object.hasOwn(platformFullNames, platform) ? platform : 'unknown';
     const platformName = platformFullNames[iconKey] || ch.platform || '未知平台';
+    const sleeping = ch.channelState === 'Sleeping';
+    const onDemand = sleeping || ch.autoSleep === true || ch.autoSleepEnabled === true;
 
     let statusBadgeClass = 'waiting';
     let statusPillHtml = '';
@@ -725,6 +727,9 @@ function createChannelCardHtml(ch, canReorder = true) {
     if (!ch.enable) {
         statusBadgeClass = 'disabled';
         statusPillHtml = `<span class="status-dot-pulse disabled"></span><span>已停用</span>`;
+    } else if (sleeping) {
+        statusBadgeClass = 'sleeping';
+        statusPillHtml = '<span class="status-dot-pulse sleeping"></span><span>休眠中</span>';
     } else if (ch.isLive || ch.channelState === 'Streaming') {
         statusBadgeClass = 'live';
         statusPillHtml = `
@@ -788,9 +793,12 @@ function createChannelCardHtml(ch, canReorder = true) {
         }
     }
 
+    const canWake = sleeping || (onDemand && ['Starting', 'Checking'].includes(ch.channelState));
     const canPreview = ch.enable && Boolean(ch.hlsUrl) &&
-        (ch.isLive || ch.channelState === 'Ready' || ch.channelState === 'Offline');
-    const previewTitle = ch.channelState === 'Offline' ? '打开频道，等待开播' : '试播';
+        (ch.isLive || ch.channelState === 'Ready' || ch.channelState === 'Offline' || canWake);
+    const previewTitle = canWake ? '打开频道，等待唤醒' : ch.channelState === 'Offline' ? '打开频道，等待开播' : '试播';
+    let outputQuality = ch.actualQuality ? youtubeQualityLabel(ch.actualQuality) : '—';
+    if (ch.performanceFallback) outputQuality += '（性能回退）';
     const previewBtnHtml = canPreview
         ? `<button class="btn-icon" data-channel-action="preview" title="${previewTitle}" aria-label="${previewTitle}">
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
@@ -843,7 +851,7 @@ function createChannelCardHtml(ch, canReorder = true) {
                     </div>
                     ${platformKey === 'youtube' && ch.enable ? `<div class="info-item">
                         <span class="info-label">实际输出:</span>
-                        <span class="info-value">${escapeHtml(ch.actualQuality ? youtubeQualityLabel(ch.actualQuality) : '—')}</span>
+                        <span class="info-value" title="${escapeHtml(ch.performanceFallbackReason || outputQuality)}">${escapeHtml(outputQuality)}</span>
                     </div>` : ''}
                     <div class="info-item">
                         <span class="info-label">Cookie 授权:</span>
@@ -857,10 +865,13 @@ function createChannelCardHtml(ch, canReorder = true) {
             </div>
 
             <div class="channel-actions">
-                <label class="switch-label" title="切换频道开启/关闭">
-                    <input type="checkbox" ${ch.enable ? 'checked' : ''} onchange="toggleChannel('${ch.id}')">
-                    <span class="switch-slider"></span>
-                </label>
+                <div class="channel-mode">
+                    <label class="switch-label" title="切换频道开启/关闭">
+                        <input type="checkbox" aria-label="启用频道" ${ch.enable ? 'checked' : ''} onchange="toggleChannel('${ch.id}')">
+                        <span class="switch-slider"></span>
+                    </label>
+                    ${onDemand ? '<span class="channel-sleep-mode">按需休眠</span>' : ''}
+                </div>
 
                 <div class="action-btns">
                     ${previewBtnHtml}
@@ -1494,6 +1505,7 @@ function openAddChannelModal() {
     document.getElementById('channel-url').value = '';
     document.getElementById('youtube-title-filter').value = '';
     document.getElementById('channel-enable').checked = true;
+    document.getElementById('channel-auto-sleep').checked = false;
 
     // 默认空状态，不显示任何平台识别或Cookie匹配标签
     updatePlatformUi(null, false);
@@ -1502,8 +1514,8 @@ function openAddChannelModal() {
 }
 
 function openEditChannelModal(id) {
-    const channel = appState.config?.channels?.find(c => c.id === id) || 
-                    appState.status?.channels?.find(c => c.id === id);
+    const status = appState.status?.channels?.find(c => c.id === id);
+    const channel = appState.config?.channels?.find(c => c.id === id) || status;
     if (!channel) return;
 
     appState.editingChannelId = id;
@@ -1514,12 +1526,17 @@ function openEditChannelModal(id) {
     document.getElementById('channel-url').value = channel.url;
     document.getElementById('youtube-title-filter').value = channel.titleFilter || '';
     document.getElementById('channel-enable').checked = channel.enable !== false;
+    document.getElementById('channel-auto-sleep').checked = channel.autoSleep === true;
 
     const platform = channel.platform?.toLowerCase() || detectPlatformFromUrl(channel.url);
     updatePlatformUi(platform, true);
     if (platform === 'youtube') {
         setYoutubeQualities([], channel.quality);
-        autoFetchChannelInfo(true);
+        if (status?.channelState === 'Sleeping') {
+            youtubeQualityHint('休眠期间可先选择画质上限，唤醒后按源匹配。');
+        } else {
+            autoFetchChannelInfo(true);
+        }
     } else {
         document.getElementById('channel-quality').value = channel.quality || 'OD';
     }
@@ -1551,7 +1568,8 @@ async function saveChannel(event) {
         url,
         quality,
         cookieProfileKey: platform,
-        enable
+        enable,
+        autoSleep: document.getElementById('channel-auto-sleep').checked
     };
     if (platform === 'youtube' && url.endsWith('/live')) payload.titleFilter = youtubeTitleFilter() || null;
 
@@ -1564,7 +1582,7 @@ async function saveChannel(event) {
         });
 
         if (res.ok) {
-            showToast(appState.editingChannelId ? '频道已更新' : '频道已添加并开始推流', 'success');
+            showToast(appState.editingChannelId ? '频道已更新' : '频道已添加', 'success');
             closeModal('modal-channel');
             await loadConfig();
             await loadStatus();
