@@ -816,7 +816,7 @@ function createChannelCardHtml(ch, canReorder = true) {
                     </div>
                     <div class="info-item">
                         <span class="info-label">画质</span>
-                        <span class="info-value">${platformKey === 'youtube' ? youtubeCardQualityHtml(ch) : escapeHtml(ch.quality || 'OD')}</span>
+                        <span class="info-value">${platformKey === 'youtube' ? youtubeCardQualityHtml(ch) : escapeHtml(standardQualityLabel(ch.quality))}</span>
                     </div>
                     <div class="info-item">
                         <span class="info-label">Cookie</span>
@@ -1202,6 +1202,17 @@ function youtubeSourceUrl(rawUrl) {
     if (parts[0] === 'channel' ? !/^UC[A-Za-z0-9_-]{22}$/.test(name) :
         name.length > 100 || !/^[\p{L}\p{M}\p{N}._·-]+$/u.test(name) || !/[\p{L}\p{N}]/u.test(name)) return '';
     return 'https://www.youtube.com/' + (handle ? '@' : parts[0] + '/') + encodeURIComponent(name) + '/live';
+}
+
+function standardQualityLabel(value) {
+    switch (String(value ?? '').toUpperCase()) {
+        case '':
+        case 'OD': return 'OD（原画）';
+        case 'BD': return 'BD（蓝光）';
+        case 'HD': return 'HD（超清）';
+        case 'SD': return 'SD（高清）';
+        default: return value;
+    }
 }
 
 const YOUTUBE_QUALITY_PRESETS = ['2160p60', '1440p60', '1080p60', '1080p', '720p60', '720p', '480p'];

@@ -96,8 +96,26 @@ test('every platform has the same four card detail rows', () => {
             actualQuality: '1080p60', performanceFallback: true });
         assert.deepEqual([...card.matchAll(/<span class="info-label">([^<]*)<\/span>/g)].map(m => m[1]),
             ['频道 ID', '画质', 'Cookie', '来源'], platform);
-        if (platform !== 'youtube') assert.equal(qualityRow(card).text, 'OD');
+        if (platform !== 'youtube') assert.equal(qualityRow(card).text, 'OD（原画）');
     }
+});
+
+test('standard quality codes use the editor labels regardless of case and default to original quality', () => {
+    const samples = [
+        ['OD', 'OD（原画）'], ['BD', 'BD（蓝光）'], ['HD', 'HD（超清）'], ['SD', 'SD（高清）'],
+        ['od', 'OD（原画）'], ['bD', 'BD（蓝光）'], ['Hd', 'HD（超清）'], ['sd', 'SD（高清）'],
+        ['', 'OD（原画）'], [null, 'OD（原画）'], [undefined, 'OD（原画）']
+    ];
+    for (const [quality, expected] of samples) {
+        const row = qualityRow(renderCard({ platform: 'huya', quality }));
+        assert.equal(row.text, expected);
+    }
+    assert.equal(qualityRow(renderCard({ platform: 'youtube', quality: 'OD' })).text, '自动');
+});
+
+test('custom quality labels preserve case and escape HTML when rendered on a channel card', () => {
+    const row = qualityRow(renderCard({ platform: 'douyu', quality: 'Custom-A & <b>"Master"</b>' }));
+    assert.equal(row.text, 'Custom-A &amp; &lt;b&gt;&quot;Master&quot;&lt;/b&gt;');
 });
 
 test('sleeping, offline and unmeasured YouTube cards show only the selected cap', () => {
