@@ -67,6 +67,134 @@ public sealed partial class HuyaRecoveryIntegrationTests
         Assert.Equal(1, scope.Extractor.LookupCount);
     }
 
+    [Theory]
+    [InlineData(ChannelState.Offline)]
+    [InlineData(ChannelState.Ended)]
+    [InlineData(ChannelState.Error)]
+    public async Task SleepingOpenUsesFirstSourceVerdictDuringGrace(ChannelState verdict)
+    {
+        await using var scope = new RecoveryTestScope();
+        scope.Channel.AutoSleep = true;
+        Globals.UpdateState(scope.Channel.Id, ChannelState.Sleeping);
+        var token = TestContext.Current.CancellationToken;
+        var open = scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, token);
+        await scope.Extractor.Entered.WaitAsync(TestTimeout, token);
+        if (verdict == ChannelState.Offline) scope.Extractor.ReportOffline();
+        else if (verdict == ChannelState.Ended) scope.Extractor.ReportEnded();
+        else scope.Extractor.ReportAuthenticationError();
+
+        var playlist = await open.WaitAsync(TestTimeout, token);
+        Assert.Equal(verdict, Globals.GetState(scope.Channel.Id));
+        if (verdict == ChannelState.Offline)
+        {
+            Assert.Contains("waiting-", playlist);
+            Assert.DoesNotContain("waking-", playlist);
+        }
+        else Assert.Null(playlist); // Existing HTTP 503 contract for a fresh Ended/Error tune.
+        Assert.Equal(1, scope.Extractor.LookupCount);
+    }
+
+    [Fact]
+    public async Task CancellingTheFirstViewerLeavesTheSharedWakeAvailableImmediately()
+    {
+        await using var scope = new RecoveryTestScope();
+        scope.Channel.AutoSleep = true;
+        Globals.UpdateState(scope.Channel.Id, ChannelState.Sleeping);
+        var token = TestContext.Current.CancellationToken;
+        using var firstClient = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var first = scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, firstClient.Token);
+        try
+        {
+            await scope.Extractor.Entered.WaitAsync(TestTimeout, token);
+            firstClient.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+            var next = scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, token);
+            Assert.True(next.IsCompletedSuccessfully);
+            Assert.Contains("waking-", await next);
+            Assert.Equal(1, scope.Extractor.LookupCount);
+        }
+        finally { scope.Extractor.ReportOffline(); }
+    }
+
+    [Fact]
+    public async Task DisablingAChannelDuringFirstWakeReturnsNoPlaylist()
+    {
+        await using var scope = new RecoveryTestScope();
+        scope.Channel.AutoSleep = true;
+        Globals.UpdateState(scope.Channel.Id, ChannelState.Sleeping);
+        var token = TestContext.Current.CancellationToken;
+        var open = scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, token);
+        try
+        {
+            await scope.Extractor.Entered.WaitAsync(TestTimeout, token);
+            lock (Globals.ConfigLock) scope.Channel.Enable = false;
+            Assert.Null(await open.WaitAsync(TestTimeout, token));
+        }
+        finally { scope.Extractor.ReportOffline(); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SleepingOpenUsesTheFirstPublishedSegmentBeforeOrAfterGrace(bool fast)
+    {
+        await using var scope = new RecoveryTestScope();
+        scope.Channel.AutoSleep = true;
+        Globals.UpdateState(scope.Channel.Id, ChannelState.Sleeping);
+        var token = TestContext.Current.CancellationToken;
+        var elapsed = Stopwatch.StartNew();
+        var open = scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, token);
+        try
+        {
+            await scope.Extractor.Entered.WaitAsync(TestTimeout, token);
+            if (!fast)
+            {
+                var waking = await open.WaitAsync(TimeSpan.FromSeconds(3), token);
+                Assert.True(elapsed.Elapsed >= TimeSpan.FromSeconds(1.7));
+                Assert.Equal(2, waking!.Split('\n').Count(line => line.Contains("waking-")));
+            }
+
+            // Publish one complete, locally generated TS, as if it had just arrived from FFmpeg.
+            using var huya = new DisposableHuyaExtractor();
+            var live = InstallRunningHuyaSession(scope, huya, sessionId: Guid.NewGuid().ToString("N"));
+            string name = Assert.Single(PublishPlayableSegments(scope.ChannelDirectory, live.Session.SessionId, 1));
+
+            var manifest = fast ? await open.WaitAsync(TestTimeout, token) :
+                await scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, token);
+            Assert.NotNull(manifest);
+            Assert.Contains(name, manifest);
+            Assert.Equal(fast ? 0 : 2, manifest.Split('\n').Count(line => line.Contains("waking-")));
+            Assert.Equal(1, scope.Extractor.LookupCount);
+        }
+        finally { scope.Extractor.ReportOffline(); }
+    }
+
+    [Fact]
+    public async Task AlreadyStreamingDemandChannelKeepsItsFullNativeWindowOnFirstTune()
+    {
+        await using var scope = new RecoveryTestScope();
+        scope.Channel.AutoSleep = true;
+        using var huya = new DisposableHuyaExtractor();
+        var live = InstallRunningHuyaSession(scope, huya, sessionId: Guid.NewGuid().ToString("N"));
+        string[] names = PublishPlayableSegments(scope.ChannelDirectory, live.Session.SessionId, 3);
+        Globals.UpdateState(scope.Channel.Id, ChannelState.Streaming);
+        var manifest = await scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, TestContext.Current.CancellationToken);
+        Assert.NotNull(manifest);
+        Assert.All(names, file => Assert.Contains(file, manifest));
+        Assert.DoesNotContain("waking-", manifest);
+        Assert.Equal(0, scope.Extractor.LookupCount);
+    }
+
+    private static string[] PublishPlayableSegments(string directory, string sessionId, int count)
+    {
+        var names = Enumerable.Range(0, count).Select(i => $"segment_{sessionId}_{i:D10}.ts").ToArray();
+        for (int i = 0; i < names.Length; i++)
+            File.WriteAllBytes(Path.Combine(directory, names[i]), RetryMedia.GetSegment(i));
+        File.WriteAllText(Path.Combine(directory, "stream.m3u8"), "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n" +
+            string.Concat(names.Select(file => $"#EXTINF:3.413333,\n{file}\n")));
+        return names;
+    }
+
     [Fact]
     public async Task AlwaysOnFirstViewersShareOneLookupAndReceiveTheConfirmedOfflineStream()
     {
@@ -93,7 +221,7 @@ public sealed partial class HuyaRecoveryIntegrationTests
         var token = TestContext.Current.CancellationToken;
         scope.Channel.AutoSleep = true;
         Globals.UpdateState(scope.Channel.Id, ChannelState.Sleeping);
-        Assert.Contains("waking-", await scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, token));
+        Assert.Contains("waking-", await scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, token, wakeGraceMilliseconds: 50));
         // Player discovery may open the manifest twice before committing to this channel.
         Assert.Contains("waking-", await scope.Service.OpenPlaybackAsync(scope.Channel.Id, true, token));
         await scope.Extractor.Entered.WaitAsync(TestTimeout, token);
@@ -239,7 +367,7 @@ public sealed partial class HuyaRecoveryIntegrationTests
         scope.Channel.AutoSleep = onDemand;
         scope.Extractor.ReportOffline();
         string? manifest = await scope.Service.OpenPlaybackAsync(scope.Channel.Id, onDemand, TestContext.Current.CancellationToken);
-        Assert.Contains(onDemand ? "waking-" : "waiting-", manifest);
+        Assert.Contains("waiting-", manifest);
         await WaitForVerdictAsync(Globals.ChannelStatuses.First(s => s.Id == scope.Channel.Id), ChannelState.Offline, TestContext.Current.CancellationToken);
         Assert.Equal(1, scope.Extractor.LookupCount);
     }
@@ -1004,7 +1132,8 @@ public sealed partial class HuyaRecoveryIntegrationTests
         }
     }
 
-    private static SwitchFixture InstallRunningHuyaSession(RecoveryTestScope scope, HuyaExtractor extractor, bool flv = false)
+    private static SwitchFixture InstallRunningHuyaSession(RecoveryTestScope scope, HuyaExtractor extractor, bool flv = false,
+        string sessionId = "huya-test-session")
     {
         scope.Channel.Platform = "huya";
         var candidates = new JsonArray();
@@ -1015,7 +1144,6 @@ public sealed partial class HuyaRecoveryIntegrationTests
         Globals.Extractors[scope.Channel.Id] = extractor;
         var state = new HuyaChannelLineState(StreamManagerService.SourceFingerprint(scope.Channel));
         PrivateDictionary<HuyaChannelLineState>(scope.Service, "_huyaLineStates")[scope.Channel.Id] = state;
-        const string sessionId = "huya-test-session";
         DateTime created = DateTime.UtcNow.AddMinutes(-5);
         long generation = state.BindSession(sessionId, extractor.Candidates[0].Key, created);
         Directory.CreateDirectory(scope.ChannelDirectory);
@@ -1214,6 +1342,7 @@ public sealed partial class HuyaRecoveryIntegrationTests
         }
         internal void Complete() => _result.TrySetResult(_source);
         internal void ReportOffline() => _result.TrySetException(new Exception("Not Live"));
+        internal void ReportEnded() => _result.TrySetException(new Exception("Not Live (未开播)：YouTube 直播已结束。"));
         internal void ReportAuthenticationError() => _result.TrySetException(new Exception("Cookie Invalid"));
         public void Dispose() => _httpClient.Dispose();
     }

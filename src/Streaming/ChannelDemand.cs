@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 
 public partial class StreamManagerService
 {
@@ -50,8 +51,10 @@ public partial class StreamManagerService
         }
     }
 
-    private string? OpenDemandPlayback(string id)
+    private async Task<string?> OpenDemandPlaybackAsync(string id, CancellationToken token, int graceMilliseconds)
     {
+        token.ThrowIfCancellationRequested();
+        long requestedAt = Stopwatch.GetTimestamp();
         var channel = GetEnabledChannel(id);
         if (channel == null) return null;
         RecordDemand(id);
@@ -75,26 +78,45 @@ public partial class StreamManagerService
             }
         }
 
-        // Render before starting discovery. The viewer and any concurrent viewers can read
-        // their first segments even when the platform hangs or the original HTTP request ends.
+        // Only the request that started a sleeping channel can wait. Upstream discovery is
+        // shared and survives an individual viewer cancelling or opening another connection.
+        bool started = QueueDemandStart(id, state);
+        bool firstWake = started && state == ChannelState.Sleeping && !HasPlaybackWindow(id);
+        if (firstWake)
+        {
+            var grace = TimeSpan.FromMilliseconds(graceMilliseconds);
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                if (GetEnabledChannel(id) != channel) return null;
+                state = Globals.GetState(id);
+                if (state is ChannelState.Offline or ChannelState.Ended or ChannelState.Error) break;
+                if ((_sessions.ContainsKey(id) || HasPlaybackWindow(id)) &&
+                    ReadPlaybackManifest(id, verifyOpening: true) is { } ready) return ready;
+                var remaining = grace - Stopwatch.GetElapsedTime(requestedAt);
+                if (remaining <= TimeSpan.Zero) break;
+                await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(remaining.TotalMilliseconds, 50)), token);
+            }
+        }
+
+        if (GetEnabledChannel(id) != channel) return null;
         string? manifest = state == ChannelState.Ended ? ReadEndedPlayback(id) :
             ReadPlaybackManifest(id, confirmedOffline: state == ChannelState.Offline,
-                sourceError: state == ChannelState.Error,
+                sourceError: state == ChannelState.Error, verifyOpening: firstWake,
                 waking: state is ChannelState.Sleeping or ChannelState.Starting or ChannelState.Checking
                     or ChannelState.Disabled or ChannelState.Ready or ChannelState.Restarting);
         if (manifest == null && state == ChannelState.Streaming)
             manifest = ReadPlaybackManifest(id, waking: true);
-        QueueDemandStart(id, state);
         return manifest;
     }
 
-    private void QueueDemandStart(string id, ChannelState state)
+    private bool QueueDemandStart(string id, ChannelState state)
     {
         if (_sessions.ContainsKey(id) || ShouldDelaySourceRetry(id, state) ||
-            (_automaticRetryNotBefore.TryGetValue(id, out var retryAt) && retryAt > DateTime.UtcNow)) return;
+            (_automaticRetryNotBefore.TryGetValue(id, out var retryAt) && retryAt > DateTime.UtcNow)) return false;
         lock (_demandLock)
         {
-            if (_demandStopping || _demandStarts.ContainsKey(id)) return;
+            if (_demandStopping || _demandStarts.ContainsKey(id)) return false;
             var job = new DemandStart();
             _demandStarts.Add(id, job);
             job.Work = Task.Run(async () =>
@@ -125,6 +147,7 @@ public partial class StreamManagerService
                     if (cancelled) NotifyConfigChanged();
                 }
             });
+            return true;
         }
     }
 

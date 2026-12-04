@@ -27,6 +27,15 @@ internal static class TimedTransportStream
     internal static bool TryReadClocks(string path, out long ticks, out long? audioPts) =>
         TryReadClocks(path, true, out ticks, out audioPts);
 
+    internal static long? ReadFirstAudioPts(byte[] segment)
+    {
+        using var stream = new MemoryStream(segment, writable: false);
+        var video = PlaybackSegmentValidation.ReadProgramStream(stream);
+        if (!video.KnownVideo) return null;
+        FindClocks(segment.AsSpan((int)stream.Position), video.Pid, true, out _, out var audioPts);
+        return audioPts;
+    }
+
     internal static bool TryReadClockBounds(string path, out SegmentClockBounds bounds)
     {
         bounds = default;

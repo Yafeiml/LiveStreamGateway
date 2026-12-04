@@ -13,6 +13,7 @@ internal sealed class PlaybackTimeline(
     // Eight ready-to-read 3.4s parts exceed three target durations. A tuner can open and probe
     // the offline service immediately, without waiting in real time for an initial HLS window.
     private const int WaitingStartupSegments = 8;
+    private const int WakingStartupSegments = 2;
     private const long ClockWrap = 1L << 33;
     private const long ClockMask = ClockWrap - 1;
     // 从低位 1 秒起步，远离 2^33 (~26.51h) 回绕悬崖，避免冷启动不久就触发 33-bit 回绕撕裂。
@@ -76,7 +77,7 @@ internal sealed class PlaybackTimeline(
         Func<string, PlaybackVideoCodec>? getCodec = null, Func<string, long?>? readVideoClock = null,
         bool confirmedOffline = false, bool sourceError = false,
         Func<PlaybackVideoCodec, PlaybackVideoCodec, bool, string?>? selectCompatibleSession = null,
-        bool useReorderedAvcSlate = false, bool waking = false)
+        bool useReorderedAvcSlate = false, bool waking = false, bool verifyOpening = false)
     {
         lock (_gate)
         {
@@ -94,8 +95,6 @@ internal sealed class PlaybackTimeline(
 
             getCodec ??= PlaybackSegmentValidation.GetVideoCodec;
             bool noNativeSession = sourceSessionId == null;
-            // An on-demand viewer can arrive while FFmpeg has published only its first part.
-            // Establish the opening presentation before considering the normal two-part handoff.
             if (waking && _window.Count == 0)
             {
                 BeginOpeningSlate(now, Picture.Waking);
@@ -106,7 +105,7 @@ internal sealed class PlaybackTimeline(
                 source = SelectWaitingSource(source, ref sourceSessionId, channelDirectory, getCodec, selectCompatibleSession);
             if (source != null && now - source.Written <= Grace(source.TargetDuration))
                 AppendReal(source, sourceSessionId!, channelDirectory, isDecodable, getCodec,
-                    readVideoClock, now);
+                    readVideoClock, now, verifyOpening);
             if (confirmedOffline && noNativeSession && _picture != Picture.Waiting)
             {
                 BeginOpeningSlate(now, Picture.Waiting);
@@ -204,6 +203,7 @@ internal sealed class PlaybackTimeline(
     private static TimeSpan Grace(int targetDuration) => TimeSpan.FromSeconds(Math.Clamp(targetDuration * 2d + 1, 9, 25));
 
     private bool CanInsertRetry => _nextClock.HasValue && _videoCodec is PlaybackVideoCodec.Avc or PlaybackVideoCodec.Hevc;
+    private bool CanWakeFromOnePart => _picture == Picture.Waking && _nativeCodec == _waitingCodec && !_shortenGops;
 
     private static long? ReadClock(string file) => TimedTransportStream.TryReadVideoClock(file, out long ticks) ? ticks : null;
 
@@ -308,27 +308,28 @@ internal sealed class PlaybackTimeline(
         }
         if (_picture != Picture.Live && source.Segments.Count >= 2 &&
             getCodec(Path.Combine(directory, source.Segments[^2].File)) != _waitingCodec)
-            return null; // A codec change may straddle this recovery pair.
+        {
+            // A codec change straddles this pair. Only a waking viewer can join the matching tail alone.
+            return CanWakeFromOnePart ? source with { Segments = [source.Segments[^1]] } : null;
+        }
         return source;
     }
 
     private void AppendReal(Source source, string session, string directory, Func<string, bool> isDecodable,
-        Func<string, PlaybackVideoCodec> getCodec, Func<string, long?>? customReadClock, DateTimeOffset now)
+        Func<string, PlaybackVideoCodec> getCodec, Func<string, long?>? customReadClock, DateTimeOffset now, bool verifyOpening)
     {
         var tail = source.Segments[^1];
         bool sameSession = session == _realSession;
         if (sameSession && tail.Sequence <= _lastRealSequence) return;
         bool initial = _window.Count == 0;
         bool recovering = !initial && (_picture != Picture.Live || !sameSession);
+        bool directWake = initial && verifyOpening;
+        bool useTailOnly = false;
         SegmentClockBounds? recoveryBounds = null;
         long? recoveryClock = null;
-        if (recovering && CanInsertRetry)
+        bool ReadJoinClock(string file, bool requireClock)
         {
-            if (source.Segments.Count < 2) return;
-            var previous = source.Segments[^2];
-            if ((sameSession && previous.Sequence <= _lastRealSequence) || tail.Discontinuity) return;
-            if (!Verify(previous.File, directory, isDecodable) || !Verify(tail.File, directory, isDecodable)) return;
-            string firstPath = Path.Combine(directory, previous.File);
+            string firstPath = Path.Combine(directory, file);
             if (customReadClock != null)
                 recoveryClock = customReadClock(firstPath);
             else
@@ -336,10 +337,27 @@ internal sealed class PlaybackTimeline(
                 recoveryBounds = ReadClockBounds(firstPath);
                 recoveryClock = recoveryBounds?.FirstVideoDts ?? ReadClock(firstPath);
             }
-            if (recoveryClock == null && getCodec(firstPath) is PlaybackVideoCodec.Avc or PlaybackVideoCodec.Hevc) return;
+            return recoveryClock.HasValue || (!requireClock && getCodec(firstPath) is not (PlaybackVideoCodec.Avc or PlaybackVideoCodec.Hevc));
+        }
+        if (directWake || (recovering && CanInsertRetry))
+        {
+            bool canUseTailOnly = directWake || CanWakeFromOnePart;
+            bool pairReady = false;
+            if (!directWake && source.Segments.Count >= 2 && !tail.Discontinuity)
+            {
+                var previous = source.Segments[^2];
+                pairReady = (!sameSession || previous.Sequence > _lastRealSequence) &&
+                    Verify(previous.File, directory, isDecodable) && ReadJoinClock(previous.File, requireClock: false);
+            }
+            if ((!pairReady && !canUseTailOnly) || !Verify(tail.File, directory, isDecodable)) return;
+            if (!pairReady)
+            {
+                if (!ReadJoinClock(tail.File, requireClock: true)) return;
+                useTailOnly = true;
+            }
         }
 
-        IEnumerable<SourceSegment> incoming = recovering ? source.Segments.TakeLast(2) : source.Segments;
+        IEnumerable<SourceSegment> incoming = useTailOnly ? [tail] : recovering ? source.Segments.TakeLast(2) : source.Segments;
         if (sameSession) incoming = incoming.Where(s => s.Sequence > _lastRealSequence);
         bool first = true, codecMayHaveChanged = !sameSession;
         foreach (var s in incoming)
@@ -387,6 +405,19 @@ internal sealed class PlaybackTimeline(
                     long targetVideo = expected;
                     if (bounds?.FirstAudioPts is { } firstAudio && _nextAudioClock is { } expectedAudioClock)
                     {
+                        if (first && recovering && _window[^1].Picture == Picture.Waking)
+                        {
+                            var slate = _window[^1];
+                            long? end = RetryMedia.GetWakingAudioEndTicks90k(_lastSlot,
+                                slate.File.StartsWith("waking-hevc-", StringComparison.Ordinal),
+                                slate.File.StartsWith("waking-reorder-", StringComparison.Ordinal));
+                            if (end.HasValue)
+                            {
+                                long audioEnd = (end.Value + slate.Offset) & ClockMask;
+                                if (TimedTransportStream.ClockDiff(audioEnd, expectedAudioClock) > 0)
+                                    expectedAudioClock = audioEnd;
+                            }
+                        }
                         long avLead = TimedTransportStream.ClockDiff(rawClock!.Value, firstAudio);
                         if (Math.Abs(avLead) <= 15L * 90_000)
                         {
@@ -456,7 +487,8 @@ internal sealed class PlaybackTimeline(
     {
         if (_window.Count == 0)
         {
-            long firstSlot = Math.Max(_lastSlot + 1, SlotAt(now) - WaitingStartupSegments + 1);
+            int openingCount = picture == Picture.Waking ? WakingStartupSegments : WaitingStartupSegments;
+            long firstSlot = Math.Max(_lastSlot + 1, SlotAt(now) - openingCount + 1);
             _firstSequence = Math.Max(_firstSequence, firstSlot);
             // Native Huya playlists use epoch-based sequences. A tuner still polling across
             // a gateway restart must also see an advancing sequence in the waiting playlist.
@@ -469,7 +501,7 @@ internal sealed class PlaybackTimeline(
             }
             _lastSlot = firstSlot - 1;
             _nextRetryAt = now;
-            for (int i = 0; i < WaitingStartupSegments - 1; i++)
+            for (int i = 0; i < openingCount - 1; i++)
                 _nextRetryAt -= TimeSpan.FromSeconds(RetryMedia.GetDurationTicks90k(firstSlot + i) / 90000d);
         }
         else if (_picture == Picture.Live)

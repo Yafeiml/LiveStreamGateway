@@ -3524,9 +3524,10 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
 
     }
 
-    internal async Task<string?> OpenPlaybackAsync(string channelId, bool onDemand, CancellationToken token)
+    internal async Task<string?> OpenPlaybackAsync(string channelId, bool onDemand, CancellationToken token,
+        int wakeGraceMilliseconds = 1800)
     {
-        if (onDemand) return OpenDemandPlayback(channelId);
+        if (onDemand) return await OpenDemandPlaybackAsync(channelId, token, wakeGraceMilliseconds);
         Globals.LastClientAccessTime[channelId] = DateTime.UtcNow;
         string? Read(ChannelState state) => state == ChannelState.Ended ? ReadEndedPlayback(channelId) : ReadPlaybackManifest(channelId,
             confirmedOffline: state == ChannelState.Offline, sourceError: state == ChannelState.Error);

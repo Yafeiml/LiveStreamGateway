@@ -18,7 +18,7 @@ public partial class StreamManagerService
         Path.Combine(Globals.HLS_FULL_PATH, channelId, "timeline-clock.json");
 
     internal string? ReadPlaybackManifest(string channelId, bool confirmedOffline = false, bool sourceError = false,
-        bool waking = false)
+        bool waking = false, bool verifyOpening = false)
     {
         var config = GetEnabledChannel(channelId);
         // Jellyfin probes the AVC waiting slate before it sees the live stream's reordered frames.
@@ -35,10 +35,16 @@ public partial class StreamManagerService
             if (!channel.Current.HasRecentViewer(now)) session?.Compatibility.Release();
             return channel.Current.Render(directory, sessionId, now, PlaybackSegmentValidation.CanResume,
                 confirmedOffline: confirmedOffline, sourceError: sourceError,
-                useReorderedAvcSlate: useReorderedAvcSlate, waking: waking,
+                useReorderedAvcSlate: useReorderedAvcSlate, waking: waking, verifyOpening: verifyOpening,
                 selectCompatibleSession: (input, target, shortenGops) => session?.Compatibility.Select(FFMPEG_EXE_PATH,
                     directory, session.SessionId, input, target, shortenGops, now, details => LogLifecycle(channelId, "waiting-codec", details)));
         }
+    }
+
+    private bool HasPlaybackWindow(string channelId)
+    {
+        if (!_playback.TryGetValue(channelId, out var channel)) return false;
+        lock (channel) return channel.Current.HasStarted;
     }
 
     private void ResetSleepingPlayback(string channelId)

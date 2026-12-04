@@ -38,23 +38,48 @@ public sealed class PlaybackTimelineTests : IDisposable
 
     private string? Render(string? id, double seconds, Func<string, bool>? verify = null, Func<string, PlaybackVideoCodec>? codec = null,
         Func<string, long?>? readClock = null, bool offline = false, bool sourceError = false,
-        Func<PlaybackVideoCodec, PlaybackVideoCodec, bool, string?>? select = null, bool waking = false) =>
+        Func<PlaybackVideoCodec, PlaybackVideoCodec, bool, string?>? select = null, bool waking = false, bool verifyOpening = false) =>
             _timeline.Render(_dir, id, Start.AddSeconds(seconds), verify ?? (_ => true),
                 codec ?? (_ => PlaybackVideoCodec.Avc), readClock ?? (f => long.Parse(File.ReadAllText(f), CultureInfo.InvariantCulture)),
-                confirmedOffline: offline, sourceError: sourceError, selectCompatibleSession: select, waking: waking);
+                confirmedOffline: offline, sourceError: sourceError, selectCompatibleSession: select, waking: waking, verifyOpening: verifyOpening);
     private bool CanRead(string name, double seconds) => _timeline.TryGetSegment(name, Start.AddSeconds(seconds), out _, out _);
+
+    [Fact]
+    public void WakingOpensWithTwoReadablePartsAndOnlyAppendsWhenTheLastPartIsDue()
+    {
+        string opening = Render(null, 0, waking: true)!;
+        Assert.Equal(2, Media(opening).Length);
+        Assert.All(Media(opening), file => Assert.StartsWith("waking-", file));
+        Assert.All(Published(opening), file => Assert.True(CanRead(file, 0)));
+        var durations = opening.Split('\n').Where(line => line.StartsWith("#EXTINF:"))
+            .Select(line => double.Parse(line[8..^1], CultureInfo.InvariantCulture)).ToArray();
+        Assert.InRange(durations.Sum(), 6.8, 6.84);
+        Assert.Equal(8, Tag(opening, "#EXT-X-TARGETDURATION:"));
+        Assert.Equal(opening, Render(null, durations[^1] - 0.001, waking: true));
+        Assert.Equal(3, Media(Render(null, durations[^1] + 0.001, waking: true)!).Length);
+    }
+
+    [Fact]
+    public void WakingHandsOffOnOneDecodableNativePartWithAClockBeforeAppendingMoreSlate()
+    {
+        string opening = Render(null, 0, waking: true)!;
+        WriteSource(First, 19, 1, 1);
+        Assert.Equal(opening, Render(First, 1, verify: _ => false));
+        WriteSource(First, 20, 1, 2);
+        Assert.Equal(opening, Render(First, 2, readClock: _ => null));
+        string live = Render(First, 4)!;
+        Assert.Equal(Media(opening), Media(live)[..^1]);
+        Assert.Equal(Name(First, 20), Media(live)[^1]);
+        Assert.False(_timeline.IsShowingSlate(Start.AddSeconds(4)));
+        Assert.Equal(live, Render(First, 5));
+    }
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void WakingStartsImmediatelyAndOnlyHandsOffToTwoDecodableSegments(bool offlineFirst)
+    public void WaitingOrWakingSelectsTheMostRecentVerifiedPairWhenMultiplePartsAreAvailable(bool offlineFirst)
     {
-        WriteSource(First, 20, 1, 0);
-        string opening = Render(First, 0, waking: true)!;
-        Assert.Equal(8, Media(opening).Length);
-        Assert.All(Media(opening), file => Assert.StartsWith("waking-", file));
-        Assert.All(Published(opening), file => Assert.True(CanRead(file, 0)));
-        Assert.Equal(opening, Render(First, 0, waking: true));
+        string opening = Render(null, 0, waking: true)!;
         string prefix = "waking-";
         if (offlineFirst)
         {
@@ -64,12 +89,78 @@ public sealed class PlaybackTimelineTests : IDisposable
             Assert.DoesNotContain("#EXT-X-ENDLIST", waiting);
         }
         WriteSource(First, 20, 2, 6);
-        Assert.StartsWith(prefix, Media(Render(First, 6, path => !path.EndsWith(Name(First, 20)))!)[^1]);
-        WriteSource(First, 21, 2, 8);
+        Assert.StartsWith(prefix, Media(Render(First, 6, path => !path.EndsWith(Name(First, 21)))!)[^1]);
+        WriteSource(First, 21, 3, 8);
         string live = Render(First, 8)!;
-        Assert.Equal([Name(First, 21), Name(First, 22)], Media(live)[^2..]);
+        Assert.Equal([Name(First, 22), Name(First, 23)], Media(live)[^2..]);
         Assert.DoesNotContain("#EXT-X-ENDLIST", live);
         Assert.Equal(Tag(opening, "#EXT-X-MEDIA-SEQUENCE:"), Tag(live, "#EXT-X-MEDIA-SEQUENCE:"));
+    }
+
+    [Theory]
+    [InlineData("decoder")]
+    [InlineData("clock")]
+    [InlineData("codec")]
+    [InlineData("discontinuity")]
+    public void WakingCanUseTheIndependentTailWhenThePrecedingPartCannotJoin(string issue)
+    {
+        string opening = Render(null, 0, waking: true)!;
+        WriteSource(First, 20, 2, 1);
+        if (issue == "discontinuity")
+        {
+            var manifest = Path.Combine(_dir, "stream.m3u8");
+            var lines = File.ReadAllLines(manifest).ToList();
+            lines.Insert(lines.IndexOf(Name(First, 21)) - 1, "#EXT-X-DISCONTINUITY");
+            File.WriteAllLines(manifest, lines);
+            File.SetLastWriteTimeUtc(manifest, Start.AddSeconds(1).UtcDateTime);
+        }
+        string previous = Name(First, 20);
+        bool Verify(string path) => issue != "decoder" || !path.EndsWith(previous);
+        PlaybackVideoCodec Codec(string path) => issue == "codec" && path.EndsWith(previous) ? PlaybackVideoCodec.Hevc : PlaybackVideoCodec.Avc;
+        long? Clock(string path) => issue == "clock" && path.EndsWith(previous) ? null : 100000;
+        Assert.Equal(opening, Render(First, 1, Verify, Codec, _ => null));
+        string live = Render(First, 2, Verify, Codec, Clock)!;
+        Assert.Equal(Media(opening), Media(live)[..^1]);
+        Assert.Equal(Name(First, 21), Media(live)[^1]);
+        Assert.Equal(live, Render(First, 3, Verify, Codec, Clock));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WakingRequiresTwoVerifiedCompatibilityOutputParts(bool longGop)
+    {
+        Render(null, 0, waking: true);
+        int duration = longGop ? 12 : 3;
+        PlaybackVideoCodec Codec(string file) => longGop || Path.GetFileName(file).StartsWith($"segment_{Second}")
+            ? PlaybackVideoCodec.Avc : PlaybackVideoCodec.Hevc;
+        string Select(PlaybackVideoCodec input, PlaybackVideoCodec target, bool shorten)
+        {
+            Assert.Equal(longGop ? target : PlaybackVideoCodec.Hevc, input);
+            Assert.Equal(longGop, shorten);
+            return Second;
+        }
+        string manifest = $"compat-{Second}.m3u8";
+        WriteSource(First, 20, 1, 1, duration: duration);
+        WriteSource(Second, 5, 1, 1, manifestName: manifest);
+        Assert.StartsWith("waking-", Media(Render(First, 1, codec: Codec, select: Select)!)[^1]);
+        WriteSource(First, 20, 2, 2, duration: duration);
+        Assert.StartsWith("waking-", Media(Render(First, 2, codec: Codec, select: Select)!)[^1]);
+        WriteSource(Second, 5, 2, 3, manifestName: manifest);
+        Assert.Equal([Name(Second, 5), Name(Second, 6)], Media(Render(First, 3, codec: Codec, select: Select)!)[^2..]);
+    }
+
+    [Fact]
+    public void DirectWakeOnlyPublishesThePartVerifiedDuringTheFirstRequest()
+    {
+        WriteSource(First, 20, 1, 0);
+        Assert.Null(Render(First, 0, verify: _ => false, verifyOpening: true));
+        WriteSource(First, 20, 2, 1);
+        Assert.Null(Render(First, 1, readClock: _ => null, verifyOpening: true));
+        Assert.False(_timeline.HasStarted);
+        string live = Render(First, 2, verifyOpening: true)!;
+        Assert.Equal([Name(First, 21)], Media(live));
+        Assert.DoesNotContain("waking-", live);
     }
 
     [Fact]
@@ -100,6 +191,7 @@ public sealed class PlaybackTimelineTests : IDisposable
     {
         Assert.Null(Render(null, 0, sourceError: true));
         string initial = Render(null, 0, offline: true)!;
+        Assert.Equal(8, Media(initial).Length);
         Assert.Equal(initial, Render(null, 0, offline: true));
         Assert.DoesNotContain("#EXT-X-ENDLIST", initial);
         Assert.All(Media(initial), file => Assert.Matches(@"^waiting-\d+\.ts$", file));
@@ -552,39 +644,43 @@ public sealed class PlaybackTimelineTests : IDisposable
         Assert.Equal(Name(Second, 200), Published(coldPlaylist)[0]);
     }
 
-    [Fact]
-    public void RealTsAudioLeadAfterRetryDoesNotRegressAudioClock()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReorderedSlateHandoffPreservesRealTsAudioAndVideoClocks(bool waking)
     {
         const long mask = (1L << 33) - 1;
         // 使用真实内嵌 TS 素材验证 TryReadClockBounds + 音视频双轨单调对齐。
         byte[] slate0 = RetryMedia.GetSegment(0, hevc: false, waiting: false, reorder: true);
-        byte[] slate1 = RetryMedia.GetSegment(1, hevc: false, waiting: false, reorder: true);
         string f0 = Path.Combine(_dir, Name(First, 10));
-        string f1 = Path.Combine(_dir, Name(First, 11));
         File.WriteAllBytes(f0, slate0);
-        File.WriteAllBytes(f1, slate1);
         Assert.True(TimedTransportStream.TryReadClockBounds(f0, out var b0));
         Assert.True(b0.FirstAudioPts.HasValue);
         Assert.True(b0.LastAudioEnd.HasValue);
 
-        // 写一个恢复后的真实分片：人为把音频流时间戳滞后或提前制造不对称，验证不会回退。
+        // FFmpeg marks the first segment of a new HLS session as a discontinuity.
         var lines = new List<string>
         {
             "#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:4", "#EXT-X-MEDIA-SEQUENCE:10",
             "#EXT-X-DISCONTINUITY",
-            $"#EXTINF:{RetryMedia.GetDurationTicks90k(0) / 90000d:F6},", Name(First, 10),
-            $"#EXTINF:{RetryMedia.GetDurationTicks90k(1) / 90000d:F6},", Name(First, 11)
+            FormattableString.Invariant($"#EXTINF:{RetryMedia.GetDurationTicks90k(0) / 90000d:F6},"), Name(First, 10)
         };
+        if (!waking)
+        {
+            File.WriteAllBytes(Path.Combine(_dir, Name(First, 11)), RetryMedia.GetSegment(1, hevc: false, waiting: false, reorder: true));
+            lines.Add(FormattableString.Invariant($"#EXTINF:{RetryMedia.GetDurationTicks90k(1) / 90000d:F6},"));
+            lines.Add(Name(First, 11));
+        }
         string manifestPath = Path.Combine(_dir, "stream.m3u8");
         File.WriteAllLines(manifestPath, lines);
         File.SetLastWriteTimeUtc(manifestPath, Start.UtcDateTime);
 
         var timeline = new PlaybackTimeline();
-        string waiting = timeline.Render(_dir, null, Start, PlaybackSegmentValidation.CanResume,
-            confirmedOffline: true, useReorderedAvcSlate: true)!;
-        Assert.True(Tag(waiting, "#EXT-X-MEDIA-SEQUENCE:") >= Start.ToUnixTimeSeconds());
-        Assert.All(Media(waiting), file => Assert.StartsWith("waiting-reorder-", file));
-        string lastSlateUri = Published(waiting)[^1];
+        string opening = timeline.Render(_dir, null, Start, PlaybackSegmentValidation.CanResume,
+            confirmedOffline: !waking, useReorderedAvcSlate: true, waking: waking)!;
+        Assert.True(Tag(opening, "#EXT-X-MEDIA-SEQUENCE:") >= Start.ToUnixTimeSeconds());
+        Assert.All(Media(opening), file => Assert.StartsWith(waking ? "waking-reorder-" : "waiting-reorder-", file));
+        string lastSlateUri = Published(opening)[^1];
         Assert.True(timeline.TryGetSegment(lastSlateUri, Start, out string slateFile, out long slateOffset));
         long slateSlot = long.Parse(Path.GetFileNameWithoutExtension(slateFile).Split('-')[^1], CultureInfo.InvariantCulture);
         long slateEnd = (RetryMedia.GetStartTicks90k(slateSlot) + slateOffset + RetryMedia.GetDurationTicks90k(slateSlot)) & mask;
@@ -592,12 +688,57 @@ public sealed class PlaybackTimelineTests : IDisposable
         File.SetLastWriteTimeUtc(manifestPath, Start.AddSeconds(2).UtcDateTime);
         string resumed = timeline.Render(_dir, First, Start.AddSeconds(2), PlaybackSegmentValidation.CanResume,
             useReorderedAvcSlate: true)!;
-        string liveUri = Published(resumed)[^2];
+        string liveUri = Published(resumed).Single(uri => uri.EndsWith(Name(First, 10), StringComparison.Ordinal));
         Assert.True(timeline.TryGetSegment(liveUri, Start.AddSeconds(2), out _, out long liveOffset));
         long mappedVideo = (b0.FirstVideoDts + liveOffset) & mask;
         long mappedAudio = (b0.FirstAudioPts!.Value + liveOffset) & mask;
         Assert.True(TimedTransportStream.ClockDiff(mappedVideo, slateEnd) >= 0);
         Assert.True(TimedTransportStream.ClockDiff(mappedAudio, slateEnd) >= 0);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void WakingHandoffUsesTheActualAacEndOfEveryPublishedPhase(int phase)
+    {
+        const long mask = (1L << 33) - 1;
+        long slot = 500_000_000L + phase;
+        var at = DateTimeOffset.FromUnixTimeMilliseconds((long)(slot * (RetryMedia.NominalDurationSeconds * 1000)) + 20);
+        foreach (var (hevc, reorder) in new[] { (false, false), (false, true), (true, false) })
+        {
+            var timeline = new PlaybackTimeline(hevc ? PlaybackVideoCodec.Hevc : PlaybackVideoCodec.Avc);
+            string[] opening = Published(timeline.Render(_dir, null, at, PlaybackSegmentValidation.CanResume,
+                useReorderedAvcSlate: reorder, waking: true)!);
+            Assert.Equal(2, opening.Length);
+            Assert.True(timeline.TryGetSegment(opening[0], at, out _, out long priorOffset));
+            Assert.True(timeline.TryGetSegment(opening[1], at, out string lastSlate, out long slateOffset));
+            Assert.EndsWith($"-{slot}.ts", lastSlate);
+            Assert.Equal(priorOffset, slateOffset); // No phase-dependent correction between consecutive waking parts.
+
+            string slatePath = Path.Combine(_dir, "last-waking.ts");
+            File.WriteAllBytes(slatePath, RetryMedia.GetSegment(slot, hevc, PlaybackSlate.Waking, reorder));
+            Assert.True(TimedTransportStream.TryReadClockBounds(slatePath, out var slateBounds));
+            long audioEnd = (slateBounds.LastAudioEnd!.Value + slateOffset) & mask;
+            long videoEnd = (slateBounds.LastVideoEnd + slateOffset) & mask;
+
+            // Use live input with no audio lead so the previous phase's final AAC packet is the binding limit.
+            int count = phase % 2 == 0 ? 2 : 1;
+            WriteSource(First, 30, count, 0);
+            for (int n = 0; n < count; n++)
+                File.WriteAllBytes(Path.Combine(_dir, Name(First, 30 + n)), RetryMedia.GetSegment(n, hevc));
+            File.SetLastWriteTimeUtc(Path.Combine(_dir, "stream.m3u8"), at.AddSeconds(1).UtcDateTime);
+            var resumed = Published(timeline.Render(_dir, First, at.AddSeconds(1), PlaybackSegmentValidation.CanResume,
+                useReorderedAvcSlate: reorder)!);
+            Assert.Equal(2 + count, resumed.Length);
+            Assert.True(timeline.TryGetSegment(resumed[2], at.AddSeconds(1), out string firstLive, out long liveOffset));
+            Assert.Equal(Name(First, 30), firstLive);
+            Assert.True(TimedTransportStream.TryReadClockBounds(Path.Combine(_dir, firstLive), out var liveBounds));
+            Assert.Equal(audioEnd, (liveBounds.FirstAudioPts!.Value + liveOffset) & mask);
+            Assert.True(TimedTransportStream.ClockDiff((liveBounds.FirstVideoDts + liveOffset) & mask, videoEnd) >= 0);
+        }
     }
 
     [Fact]

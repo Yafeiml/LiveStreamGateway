@@ -34,6 +34,16 @@ internal static class RetryMedia
     internal static long GetStartTicks90k(long slot) =>
         (FrameBoundaries[Phase(slot)] * TicksPerFrame + CycleShift(slot)) & ClockMask;
 
+    internal static long? GetWakingAudioEndTicks90k(long slot, bool hevc, bool reorder)
+    {
+        // The five parts share one uninterrupted AAC sample clock. The next part's first
+        // audio PTS is the exclusive end of this part, including the reordered AVC lead.
+        var cycle = hevc ? WakingHevc.Value : reorder ? ReorderedWakingAvc.Value : WakingAvc.Value;
+        long next = slot + 1;
+        var audio = TimedTransportStream.ReadFirstAudioPts(cycle.Parts[Phase(next)]);
+        return audio.HasValue ? (audio.Value + CycleShift(next)) & ClockMask : null;
+    }
+
     private static long CycleShift(long slot) => (((slot / PhaseCount) & ClockMask) * CycleTicks) & ClockMask;
 
     private static int Phase(long slot)
