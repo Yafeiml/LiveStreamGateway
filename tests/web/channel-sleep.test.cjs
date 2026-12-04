@@ -21,10 +21,27 @@ function dashboard() {
 
 const channel = { id: 'sample', platform: 'huya', name: '测试', url: 'https://www.huya.com/sample', enable: true, hlsUrl: '/live/sample/stream.m3u8' };
 
+test('the channel form has a single row for enable and sleep with inline help', () => {
+    const row = html.match(/<div class="form-row switch-row">([\s\S]*?)<div class="modal-footer">/)[1];
+    const labels = [...row.matchAll(/<label\b([^>]*)>([\s\S]*?)<\/label>/g)];
+    assert.equal(labels.length, 2);
+    const expected = [['channel-enable', '启用'], ['channel-auto-sleep', '按需休眠']];
+    for (const [index, [id, text]] of expected.entries()) {
+        assert.ok(labels[index][1].includes(`for="${id}"`));
+        assert.ok(labels[index][2].includes(`id="${id}"`));
+        assert.equal(labels[index][2].replace(/<[^>]*>/g, '').trim(), text);
+    }
+    assert.match(labels[0][1], /title="关闭后暂停推流并移出 M3U 列表"/);
+    const hint = '无人观看超时后停止推流和上游探测，打开播放时自动唤醒';
+    const help = row.match(/<span\b([^>]*class="inline-help"[^>]*)>\?<\/span>/)[1];
+    for (const attr of ['aria-label', 'title']) assert.ok(help.includes(`${attr}="${hint}"`));
+    assert.doesNotMatch(html, /channel-auto-sleep-hint/);
+});
+
 test('sleep preference defaults off, round-trips edits and clears when adding another channel', async () => {
     assert.match(html, /<input[^>]*type="checkbox"[^>]*id="channel-auto-sleep"[^>]*>/);
     assert.doesNotMatch(html.match(/<input[^>]*id="channel-auto-sleep"[^>]*>/)[0], /\bchecked\b/);
-    assert.match(html, /<label[^>]*for="channel-auto-sleep"[\s\S]*?无人观看时自动休眠（按需激活）[\s\S]*?<\/label>/);
+    assert.match(html, /<label[^>]*for="channel-auto-sleep"[\s\S]*?按需休眠[\s\S]*?<\/label>/);
     const { context, state, field } = dashboard();
     Object.assign(context, {
         openModal() {}, closeModal() {}, showToast() {}, loadConfig() {}, loadStatus() {},

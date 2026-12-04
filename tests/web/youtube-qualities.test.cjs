@@ -33,8 +33,8 @@ test('an unprobed channel offers all seven presets and defaults to automatic', (
     setQualities([], 'auto');
     assert.deepEqual(field.options.map(option => option.value), presets);
     assert.equal(field.value, 'auto');
-    assert.equal(field.options[0].text, '自动（最高 4K60，按源回退）');
-    assert.equal(field.options[1].text, '4K60');
+    assert.deepEqual(field.options.map(option => option.text),
+        ['自动（最高 4K60）', '4K60', '1440p60', '1080p60', '1080p', '720p60', '720p', '480p']);
 });
 
 test('an offline probe preserves a preset or a custom cap without an unavailable label', () => {
@@ -53,11 +53,11 @@ test('a live probe replaces presets with the actual qualities and preserves the 
     setQualities([], '1080p');
     setQualities(['720p60', '480p', '480p'], field.value, true);
     assert.deepEqual(field.options.map(option => option.value), ['auto', '1080p', '720p60', '480p']);
-    assert.equal(field.options[1].text, '1080p HD（当前未提供）');
+    assert.equal(field.options[1].text, '1080p（当前未提供）');
     assert.equal(field.value, '1080p');
     setQualities(['1080p', '720p60'], field.value, true);
     assert.deepEqual(field.options.map(option => option.value), ['auto', '1080p', '720p60']);
-    assert.equal(field.options[1].text, '1080p HD');
+    assert.equal(field.options[1].text, '1080p');
     assert.equal(field.value, '1080p');
 });
 
@@ -68,7 +68,7 @@ test('2160p, 2160p50 and 2160p60 use 4K labels while retaining their original op
     for (const selected of qualities) {
         setQualities(qualities, selected, true);
         assert.deepEqual(field.options.map(option => [option.value, option.text]), [
-            ['auto', '自动（最高 4K60，按源回退）'],
+            ['auto', '自动（最高 4K60）'],
             ['2160p', '4K'], ['2160p50', '4K50'], ['2160p60', '4K60']
         ]);
         assert.equal(field.value, selected);
@@ -85,7 +85,7 @@ function renderCard(overrides) {
 }
 
 function qualityRow(card) {
-    const match = card.match(/<span class="info-label">画质等级:<\/span>([\s\S]*?)<\/div>/);
+    const match = card.match(/<span class="info-label">画质<\/span>([\s\S]*?)<\/div>/);
     assert.ok(match, 'missing quality row');
     return { html: match[1], text: match[1].replace(/<[^>]+>/g, '').trim() };
 }
@@ -95,7 +95,7 @@ test('every platform has the same four card detail rows', () => {
         const card = renderCard({ platform, quality: platform === 'youtube' ? '2160p60' : 'OD',
             actualQuality: '1080p60', performanceFallback: true });
         assert.deepEqual([...card.matchAll(/<span class="info-label">([^<]*)<\/span>/g)].map(m => m[1]),
-            ['频道 ID:', '画质等级:', 'Cookie 授权:', '源链接:'], platform);
+            ['频道 ID', '画质', 'Cookie', '来源'], platform);
         if (platform !== 'youtube') assert.equal(qualityRow(card).text, 'OD');
     }
 });

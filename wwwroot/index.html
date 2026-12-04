@@ -3,10 +3,10 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>LiveStreamGateway - 全平台直播流聚合中继网关</title>
+    <title>LiveStreamGateway - 多平台直播流中继网关</title>
     <link rel="icon" type="image/x-icon" href="favicon.ico?v=2.0.0">
     <link rel="apple-touch-icon" href="app-icon.png?v=2.0.0">
-    <link rel="stylesheet" href="css/style.css?v=2.0.0-card-quality">
+    <link rel="stylesheet" href="css/style.css?v=2.0.0-ui-polish">
     <!-- Hls.js for live preview player -->
     <script src="https://cdn.jsdelivr.net/npm/hls.js@1.7.4/dist/hls.min.js"></script>
 </head>
@@ -43,7 +43,7 @@
             <h1>LiveStreamGateway</h1>
             <p class="auth-subtitle" id="auth-subtitle">正在检查管理状态...</p>
             <div class="auth-setup-message" id="auth-setup-message" hidden>
-                <strong>✨ 首次使用引导</strong>
+                <strong>首次使用引导</strong>
                 <span id="auth-setup-message-detail">正在准备管理员密码设置...</span>
             </div>
             <form id="form-login" class="auth-form" hidden>
@@ -94,7 +94,7 @@
                 <button type="submit" class="btn btn-primary auth-submit" id="btn-login">登录</button>
             </form>
             <div class="auth-transport-warning" id="auth-transport-warning" hidden>
-                ⚠️ 当前使用 HTTP，请仅在可信局域网中设置或登录；跨不可信网络请配置 HTTPS 反向代理。
+                当前使用 HTTP，请仅在可信局域网中设置或登录；跨不可信网络请配置 HTTPS 反向代理。
             </div>
         </div>
     </div>
@@ -111,25 +111,31 @@
                         <a href="https://github.com/Yafeiml/LiveStreamGateway" target="_blank" rel="noopener noreferrer" class="brand-title-link" title="前往 GitHub 项目主页">LiveStreamGateway</a>
                         <span class="version-tag" id="app-version">v2.0.0</span>
                     </h1>
-                    <span class="sub-title">多平台直播中继与 IPTV 转换服务</span>
+                    <span class="sub-title">多平台直播流中继网关</span>
                 </div>
             </div>
 
             <div class="header-actions">
                 <div class="status-indicator">
                     <span class="pulse-dot"></span>
-                    <span id="server-status-text">服务运行中</span>
+                    <span id="server-status-text">运行中</span>
                 </div>
-                <button class="btn btn-secondary" id="btn-copy-m3u" title="复制用于 Jellyfin / IPTV 的 M3U 订阅源地址">
-                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
-                        <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-                        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-                    </svg>
-                    <span>复制 M3U 地址</span>
+                <button class="btn btn-secondary" id="btn-copy-m3u" title="复制 Jellyfin / IPTV 订阅地址">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg>
+                    <span>复制 M3U</span>
                 </button>
-                <button class="btn btn-secondary" id="btn-playback-security" title="查看或轮换独立播放访问令牌">🔑 播放令牌</button>
-                <button class="btn btn-secondary" id="btn-change-password" title="修改管理端登录密码">🔐 修改密码</button>
-                <button class="btn btn-secondary" id="btn-logout" title="退出管理控制台">退出登录</button>
+                <button class="btn btn-secondary" id="btn-playback-security">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="9" r="5"/><path d="m12 12 8 8 2-2-2-2 1-1-2-2-1 1-3-3"/></svg>
+                    <span>播放令牌</span>
+                </button>
+                <button class="btn btn-secondary" id="btn-change-password">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></svg>
+                    <span>修改密码</span>
+                </button>
+                <button class="btn btn-secondary" id="btn-logout">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4m0-8h12m-5-5 5 5-5 5"/></svg>
+                    <span>退出</span>
+                </button>
             </div>
         </header>
 
@@ -146,7 +152,7 @@
                 </div>
                 <div class="stat-data">
                     <div class="stat-value" id="stat-active-streams">0 / 0</div>
-                    <div class="stat-label">活跃推流 / 总频道数</div>
+                    <div class="stat-label">推流中 / 总频道</div>
                 </div>
             </div>
 
@@ -159,7 +165,7 @@
                 </div>
                 <div class="stat-data">
                     <div class="stat-value" id="stat-uptime">0小时 0分</div>
-                    <div class="stat-label">服务运行时长</div>
+                    <div class="stat-label">运行时长</div>
                 </div>
             </div>
 
@@ -174,15 +180,15 @@
                 </div>
                 <div class="stat-data">
                     <div style="display: flex; align-items: center; gap: 6px;">
-                        <div class="stat-value" id="stat-local-ip" style="cursor: pointer;" onclick="openHostModal()" title="点击自定义主机 IP / 域名">127.0.0.1:9898</div>
-                        <button class="btn-icon" onclick="openHostModal()" title="设置宿主机局域网 IP / 域名" style="width: 24px; height: 24px; padding: 3px; border-radius: var(--radius-sm);">
+                        <div class="stat-value" id="stat-local-ip" style="cursor: pointer;" onclick="openHostModal()" title="访问地址设置">127.0.0.1:9898</div>
+                        <button class="btn-icon" onclick="openHostModal()" title="访问地址设置" style="width: 24px; height: 24px; padding: 3px; border-radius: var(--radius-sm);">
                             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
                                 <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path>
                                 <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path>
                             </svg>
                         </button>
                     </div>
-                    <div class="stat-label">局域网中继端点 <span style="font-size: 11px; opacity: 0.7;">(点击修改)</span></div>
+                    <div class="stat-label">访问地址</div>
                 </div>
             </div>
 
@@ -198,7 +204,7 @@
                 </div>
                 <div class="stat-data">
                     <div class="stat-value" id="stat-cookie-count">—</div>
-                    <div class="stat-label">平台 Cookie 配置状态</div>
+                    <div class="stat-label">平台 Cookie</div>
                 </div>
             </div>
         </section>
@@ -208,7 +214,7 @@
             <!-- Controls Bar -->
             <div class="content-toolbar">
                 <div class="toolbar-left">
-                    <h2>频道监控与管理</h2>
+                    <h2>频道列表</h2>
                     <span class="badge" id="badge-total-channels">0 个频道</span>
                 </div>
                 <div class="toolbar-right">
@@ -220,14 +226,14 @@
                             <circle cx="10" cy="14" r="1" fill="currentColor"></circle>
                             <circle cx="15" cy="14" r="1.5" fill="currentColor"></circle>
                         </svg>
-                        <span>管理平台 Cookie</span>
+                        <span>Cookie 管理</span>
                     </button>
                     <button class="btn btn-primary" id="btn-add-channel">
                         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
                             <line x1="12" y1="5" x2="12" y2="19"></line>
                             <line x1="5" y1="12" x2="19" y2="12"></line>
                         </svg>
-                        <span>添加直播频道</span>
+                        <span>添加频道</span>
                     </button>
                     <button class="btn btn-icon" id="btn-manual-refresh" title="立即刷新">
                         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
@@ -251,38 +257,38 @@
     <div class="modal-backdrop" id="modal-channel">
         <div class="modal-card">
             <div class="modal-header">
-                <h3 id="modal-channel-title">添加直播频道</h3>
+                <h3 id="modal-channel-title">添加频道</h3>
                 <button class="modal-close" onclick="closeModal('modal-channel')">&times;</button>
             </div>
             <form id="form-channel" onsubmit="saveChannel(event)">
                 <!-- 1. 直播间链接与自动识别 -->
                 <div class="form-group">
                     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-                        <label for="channel-url" style="margin-bottom: 0;">直播间链接 / 房间号 <span class="required">*</span></label>
+                        <label for="channel-url" style="margin-bottom: 0;">直播链接 <span class="required">*</span></label>
                         <button type="button" class="btn-text-action" id="btn-auto-fetch" onclick="autoFetchChannelInfo()">
-                            ✨ 自动识别
+                            自动识别
                         </button>
                     </div>
-                    <input type="text" id="channel-url" placeholder="粘贴虎牙、斗鱼、B站或 YouTube 直播链接" required oninput="onUrlInput()" onblur="onUrlBlur()">
+                    <input type="text" id="channel-url" placeholder="粘贴虎牙、斗鱼、B站或 YouTube 链接" required oninput="onUrlInput()" onblur="onUrlBlur()">
                     <div id="detected-platform-badge" class="detected-platform-tag" style="display: none;"></div>
                 </div>
 
                 <input type="hidden" id="channel-platform" value="huya">
                 <div id="youtube-title-filter-group" hidden>
                     <div class="form-group">
-                        <label for="youtube-title-filter">标题筛选 <span class="tip">（可选）</span></label>
-                        <input type="text" id="youtube-title-filter" placeholder="例如 [A] 或 [B]，留空追播任意直播" oninput="onYouTubeFilterInput()">
+                        <label for="youtube-title-filter">标题筛选 <span class="tip">可选</span></label>
+                        <input type="text" id="youtube-title-filter" placeholder="如 [A] 或 [B]，留空匹配任意直播" oninput="onYouTubeFilterInput()">
                     </div>
                 </div>
 
-                <!-- 2. 频道名称 & 频道唯一 ID -->
+                <!-- 2. 频道名称 & 频道 ID -->
                 <div class="form-row">
                     <div class="form-group">
                         <label for="channel-name">频道名称 <span class="required">*</span></label>
-                        <input type="text" id="channel-name" placeholder="例如：虎牙-CS赛事" required>
+                        <input type="text" id="channel-name" placeholder="如 虎牙-CS赛事" required>
                     </div>
                     <div class="form-group">
-                        <label for="channel-id">频道唯一 ID <span class="tip">(留空自动生成)</span></label>
+                        <label for="channel-id">频道 ID <span class="tip">留空自动生成</span></label>
                         <input type="text" id="channel-id" placeholder="如 huya_eslcs">
                     </div>
                 </div>
@@ -290,44 +296,43 @@
                 <!-- 3. 画质等级 & 绑定 Cookie 状态 (自动匹配对应平台 Cookie) -->
                 <div class="form-row">
                     <div class="form-group">
-                        <label for="channel-quality">画质等级</label>
+                        <label for="channel-quality">画质</label>
                         <select id="channel-quality" aria-describedby="channel-quality-hint">
-                            <option value="OD">OD (原画/最高码率)</option>
-                            <option value="BD">BD (蓝光 4K/1080P)</option>
-                            <option value="HD">HD (超清)</option>
-                            <option value="SD">SD (高清)</option>
+                            <option value="OD">OD（原画）</option>
+                            <option value="BD">BD（蓝光）</option>
+                            <option value="HD">HD（超清）</option>
+                            <option value="SD">SD（高清）</option>
                         </select>
                         <small id="channel-quality-hint" class="field-hint" role="status" hidden></small>
                     </div>
                     <div class="form-group">
-                        <label>Cookie 授权状态</label>
+                        <label>Cookie 状态</label>
                         <div id="channel-cookie-status-display" class="static-field-display">
                             <span class="dot-indicator"></span>
-                            <span id="channel-cookie-status-text">自动使用对应平台 Cookie</span>
+                            <span id="channel-cookie-status-text">等待输入链接</span>
                         </div>
                     </div>
                 </div>
 
-                <!-- 4. 立即启用 -->
-                <div class="form-group checkbox-group">
-                    <label class="switch-label">
+                <div class="form-row switch-row">
+                    <label class="switch-label" for="channel-enable" title="关闭后暂停推流并移出 M3U 列表">
                         <input type="checkbox" id="channel-enable" checked>
                         <span class="switch-slider"></span>
-                        <span class="switch-text">立即启用此频道并加入 M3U 调谐器</span>
+                        <span class="switch-text">启用</span>
                     </label>
-                </div>
-                <div class="form-group checkbox-group">
-                    <label class="switch-label" for="channel-auto-sleep">
-                        <input type="checkbox" id="channel-auto-sleep" aria-describedby="channel-auto-sleep-hint">
-                        <span class="switch-slider"></span>
-                        <span class="switch-text">无人观看时自动休眠（按需激活）</span>
-                    </label>
-                    <small id="channel-auto-sleep-hint" class="switch-hint">空闲超时后停止推流和上游探测，打开播放时自动唤醒。</small>
+                    <div class="channel-mode">
+                        <label class="switch-label" for="channel-auto-sleep">
+                            <input type="checkbox" id="channel-auto-sleep" aria-describedby="channel-sleep-help">
+                            <span class="switch-slider"></span>
+                            <span class="switch-text">按需休眠</span>
+                        </label>
+                        <span class="inline-help" id="channel-sleep-help" title="无人观看超时后停止推流和上游探测，打开播放时自动唤醒" aria-label="无人观看超时后停止推流和上游探测，打开播放时自动唤醒" tabindex="0">?</span>
+                    </div>
                 </div>
 
                 <div class="modal-footer">
                     <button type="button" class="btn btn-secondary" onclick="closeModal('modal-channel')">取消</button>
-                    <button type="submit" class="btn btn-primary" id="btn-save-channel">保存并应用</button>
+                    <button type="submit" class="btn btn-primary" id="btn-save-channel">保存</button>
                 </div>
             </form>
         </div>
@@ -337,35 +342,35 @@
     <div class="modal-backdrop" id="modal-cookies">
         <div class="modal-card modal-large">
             <div class="modal-header">
-                <h3>平台 Cookie 管理</h3>
+                <h3>Cookie 管理</h3>
                 <button class="modal-close" onclick="closeModal('modal-cookies')">&times;</button>
             </div>
             <div class="modal-body">
-                <p class="section-desc">平台 Cookie 按频道自动匹配。YouTube 默认匿名播放，也可以粘贴 Cookie 使用自己的账号播放。</p>
+                <p class="section-desc">各平台 Cookie 自动绑定到对应频道；YouTube 默认匿名播放，可按需配置。</p>
                 
                 <div class="platform-cookie-grid">
                     <!-- 1. 虎牙直播 -->
                     <div class="platform-cookie-card" id="card-cookie-huya">
                         <div class="cookie-card-summary">
                             <div class="platform-brand">
-                                <span class="platform-badge-tag huya">🐯 虎牙直播</span>
+                                <span class="platform-badge-tag huya"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#platform-icon-huya"></use></svg>虎牙</span>
                                 <div class="cookie-badge-status" id="huya-cookie-tag">
                                     <span class="status-dot"></span>
-                                    <span class="status-text">未配置 (免登录模式)</span>
+                                    <span class="status-text">未配置</span>
                                 </div>
                             </div>
                             <div class="cookie-actions-group">
-                                <button type="button" class="btn btn-xs btn-secondary" onclick="verifyPlatformCookie('huya')" id="btn-verify-huya" title="立即检测 Cookie 有效性">🔍 检测</button>
-                                <button type="button" class="btn btn-xs btn-primary" onclick="togglePlatformCookieEdit('huya')" id="btn-edit-huya">✏️ 编辑</button>
+                                <button type="button" class="btn btn-xs btn-secondary" onclick="verifyPlatformCookie('huya')" id="btn-verify-huya" title="立即检测 Cookie 有效性">检测</button>
+                                <button type="button" class="btn btn-xs btn-primary" onclick="togglePlatformCookieEdit('huya')" id="btn-edit-huya">编辑</button>
                                 <button type="button" class="btn-text-danger" onclick="clearPlatformCookie('huya')" id="btn-clear-huya">清空</button>
                             </div>
                         </div>
                         <div class="cookie-card-editor" id="editor-cookie-huya" style="display: none;">
-                            <label class="editor-label">虎牙 Cookie 凭据内容：</label>
-                            <textarea id="cookie-huya" rows="4" placeholder="在此粘贴虎牙 Cookie（包含 guid, udb_guiddata, udb_passdata 等）..."></textarea>
+                            <label class="editor-label" for="cookie-huya">虎牙 Cookie</label>
+                            <textarea id="cookie-huya" rows="4" placeholder="粘贴虎牙 Cookie"></textarea>
                             <div class="editor-actions">
                                 <button type="button" class="btn btn-xs btn-secondary" onclick="togglePlatformCookieEdit('huya', false)">取消</button>
-                                <button type="button" class="btn btn-xs btn-primary" onclick="savePlatformCookie('huya')">💾 保存并检测</button>
+                                <button type="button" class="btn btn-xs btn-primary" onclick="savePlatformCookie('huya')">保存并检测</button>
                             </div>
                         </div>
                     </div>
@@ -374,24 +379,24 @@
                     <div class="platform-cookie-card" id="card-cookie-douyu">
                         <div class="cookie-card-summary">
                             <div class="platform-brand">
-                                <span class="platform-badge-tag douyu">🐬 斗鱼直播</span>
+                                <span class="platform-badge-tag douyu"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#platform-icon-douyu"></use></svg>斗鱼</span>
                                 <div class="cookie-badge-status" id="douyu-cookie-tag">
                                     <span class="status-dot"></span>
-                                    <span class="status-text">未配置 (免登录模式)</span>
+                                    <span class="status-text">未配置</span>
                                 </div>
                             </div>
                             <div class="cookie-actions-group">
-                                <button type="button" class="btn btn-xs btn-secondary" onclick="verifyPlatformCookie('douyu')" id="btn-verify-douyu" title="立即检测 Cookie 有效性">🔍 检测</button>
-                                <button type="button" class="btn btn-xs btn-primary" onclick="togglePlatformCookieEdit('douyu')" id="btn-edit-douyu">✏️ 编辑</button>
+                                <button type="button" class="btn btn-xs btn-secondary" onclick="verifyPlatformCookie('douyu')" id="btn-verify-douyu" title="立即检测 Cookie 有效性">检测</button>
+                                <button type="button" class="btn btn-xs btn-primary" onclick="togglePlatformCookieEdit('douyu')" id="btn-edit-douyu">编辑</button>
                                 <button type="button" class="btn-text-danger" onclick="clearPlatformCookie('douyu')" id="btn-clear-douyu">清空</button>
                             </div>
                         </div>
                         <div class="cookie-card-editor" id="editor-cookie-douyu" style="display: none;">
-                            <label class="editor-label">斗鱼 Cookie 凭据内容：</label>
-                            <textarea id="cookie-douyu" rows="4" placeholder="在此粘贴斗鱼 Cookie（包含 dy_did, acf_auth, dy_auth 等）..."></textarea>
+                            <label class="editor-label" for="cookie-douyu">斗鱼 Cookie</label>
+                            <textarea id="cookie-douyu" rows="4" placeholder="粘贴斗鱼 Cookie"></textarea>
                             <div class="editor-actions">
                                 <button type="button" class="btn btn-xs btn-secondary" onclick="togglePlatformCookieEdit('douyu', false)">取消</button>
-                                <button type="button" class="btn btn-xs btn-primary" onclick="savePlatformCookie('douyu')">💾 保存并检测</button>
+                                <button type="button" class="btn btn-xs btn-primary" onclick="savePlatformCookie('douyu')">保存并检测</button>
                             </div>
                         </div>
                     </div>
@@ -400,53 +405,53 @@
                     <div class="platform-cookie-card" id="card-cookie-bilibili">
                         <div class="cookie-card-summary">
                             <div class="platform-brand">
-                                <span class="platform-badge-tag bilibili">📺 哔哩哔哩</span>
+                                <span class="platform-badge-tag bilibili"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#platform-icon-bilibili"></use></svg>B站</span>
                                 <div class="cookie-badge-status" id="bilibili-cookie-tag">
                                     <span class="status-dot"></span>
-                                    <span class="status-text">未配置 (免登录模式)</span>
+                                    <span class="status-text">未配置</span>
                                 </div>
                             </div>
                             <div class="cookie-actions-group">
-                                <button type="button" class="btn btn-xs btn-secondary" onclick="verifyPlatformCookie('bilibili')" id="btn-verify-bilibili" title="立即检测 Cookie 有效性">🔍 检测</button>
-                                <button type="button" class="btn btn-xs btn-primary" onclick="togglePlatformCookieEdit('bilibili')" id="btn-edit-bilibili">✏️ 编辑</button>
+                                <button type="button" class="btn btn-xs btn-secondary" onclick="verifyPlatformCookie('bilibili')" id="btn-verify-bilibili" title="立即检测 Cookie 有效性">检测</button>
+                                <button type="button" class="btn btn-xs btn-primary" onclick="togglePlatformCookieEdit('bilibili')" id="btn-edit-bilibili">编辑</button>
                                 <button type="button" class="btn-text-danger" onclick="clearPlatformCookie('bilibili')" id="btn-clear-bilibili">清空</button>
                             </div>
                         </div>
                         <div class="cookie-card-editor" id="editor-cookie-bilibili" style="display: none;">
-                            <label class="editor-label">B站 Cookie 凭据内容：</label>
-                            <textarea id="cookie-bilibili" rows="4" placeholder="在此粘贴 B站 Cookie（包含 SESSDATA, bili_jct, DedeUserID 等）..."></textarea>
+                            <label class="editor-label" for="cookie-bilibili">B站 Cookie</label>
+                            <textarea id="cookie-bilibili" rows="4" placeholder="粘贴B站 Cookie"></textarea>
                             <div class="editor-actions">
                                 <button type="button" class="btn btn-xs btn-secondary" onclick="togglePlatformCookieEdit('bilibili', false)">取消</button>
-                                <button type="button" class="btn btn-xs btn-primary" onclick="savePlatformCookie('bilibili')">💾 保存并检测</button>
+                                <button type="button" class="btn btn-xs btn-primary" onclick="savePlatformCookie('bilibili')">保存并检测</button>
                             </div>
                         </div>
                     </div>
                     <div class="platform-cookie-card" id="card-cookie-youtube">
                         <div class="cookie-card-summary">
                             <div class="platform-brand">
-                                <span class="platform-badge-tag youtube">▶ YouTube</span>
-                                <div class="cookie-badge-status" id="youtube-cookie-tag"><span class="status-dot"></span><span class="status-text">匿名播放</span></div>
+                                <span class="platform-badge-tag youtube"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#platform-icon-youtube"></use></svg>YouTube</span>
+                                <div class="cookie-badge-status" id="youtube-cookie-tag"><span class="status-dot"></span><span class="status-text">匿名</span></div>
                             </div>
                             <div class="cookie-actions-group">
-                                <button type="button" class="btn btn-xs btn-primary" onclick="togglePlatformCookieEdit('youtube')" id="btn-edit-youtube">✏️ 编辑</button>
+                                <button type="button" class="btn btn-xs btn-primary" onclick="togglePlatformCookieEdit('youtube')" id="btn-edit-youtube">编辑</button>
                                 <button type="button" class="btn-text-danger" onclick="clearPlatformCookie('youtube')" id="btn-clear-youtube" hidden>清空</button>
                             </div>
                         </div>
                         <div class="cookie-card-editor" id="editor-cookie-youtube" style="display: none;">
-                            <label class="editor-label" for="cookie-youtube">粘贴 youtube.com 请求头中的 Cookie 值，也可以连同 Cookie: 前缀一起粘贴。</label>
+                            <label class="editor-label" for="cookie-youtube">粘贴请求头中的 Cookie 内容，支持带 Cookie: 前缀。</label>
                             <textarea id="cookie-youtube" rows="4" spellcheck="false" autocomplete="off" autocapitalize="none" placeholder="name=value; name2=value2"></textarea>
                             <div class="editor-actions">
                                 <input type="file" accept=".txt,text/plain" id="youtube-cookie-file" hidden>
                                 <button type="button" class="btn btn-xs btn-secondary" id="btn-import-youtube" title="导入仅含 youtube.com 的 Netscape cookies.txt">导入 cookies.txt</button>
                                 <button type="button" class="btn btn-xs btn-secondary" onclick="togglePlatformCookieEdit('youtube', false)">取消</button>
-                                <button type="button" class="btn btn-xs btn-primary" onclick="savePlatformCookie('youtube')">💾 保存</button>
+                                <button type="button" class="btn btn-xs btn-primary" onclick="savePlatformCookie('youtube')">保存</button>
                             </div>
                         </div>
                     </div>
                 </div>
             </div>
             <div class="modal-footer" style="display: flex; justify-content: space-between; align-items: center;">
-                <button type="button" class="btn btn-secondary" onclick="verifyAllPlatformCookies()">🔍 检测全部平台有效性</button>
+                <button type="button" class="btn btn-secondary" onclick="verifyAllPlatformCookies()">全部检测</button>
                 <button type="button" class="btn btn-primary" onclick="closeModal('modal-cookies')">完成</button>
             </div>
         </div>
@@ -456,7 +461,7 @@
     <div class="modal-backdrop" id="modal-preview">
         <div class="modal-card modal-player">
             <div class="modal-header">
-                <h3 id="preview-title">直播流实时试播</h3>
+                <h3 id="preview-title">直播试播</h3>
                 <button class="modal-close" onclick="closePreviewModal()">&times;</button>
             </div>
             <div class="player-wrapper">
@@ -464,9 +469,9 @@
                 <div class="player-error" id="player-error-msg" style="display: none;"></div>
             </div>
             <div class="player-info-bar">
-                <span class="player-url-label">HLS 播放地址：</span>
+                <span class="player-url-label">播放地址</span>
                 <code id="preview-hls-url">/p/&lt;token&gt;/live/.../stream.m3u8</code>
-                <button class="btn btn-sm btn-secondary" id="btn-copy-stream-url">复制链接</button>
+                <button class="btn btn-sm btn-secondary" id="btn-copy-stream-url">复制</button>
             </div>
         </div>
     </div>
@@ -475,22 +480,22 @@
     <div class="modal-backdrop" id="modal-host">
         <div class="modal-card">
             <div class="modal-header">
-                <h3>🌐 局域网主机 IP / 访问地址设置</h3>
+                <h3>访问地址设置</h3>
                 <button class="modal-close" onclick="closeModal('modal-host')">&times;</button>
             </div>
             <div class="modal-body" style="padding: 20px;">
                 <p style="font-size: 13px; color: var(--text-secondary); margin-bottom: 16px; line-height: 1.6;">
-                    在 Docker 容器化部署或通过 <code>localhost</code> 访问时，指定您电脑/NAS 的<strong>真实局域网 IP</strong>（如 <code>192.168.10.2</code>）或域名。配置后，所有 M3U 播放列表与单流链接将自动生成该地址，方便 TV、Jellyfin 和手机一键直连。
+                    设置本机局域网 IP 或域名后，M3U 与直播流地址将自动使用该地址，便于电视、Jellyfin 和手机访问。
                 </p>
                 <div class="form-group" style="margin-bottom: 12px;">
-                    <label class="form-label" for="input-custom-host">宿主机局域网 IP / 域名</label>
-                    <input type="text" id="input-custom-host" class="form-control" placeholder="例如: 192.168.10.2" />
+                    <label class="form-label" for="input-custom-host">局域网 IP 或域名</label>
+                    <input type="text" id="input-custom-host" class="form-control" placeholder="如 192.168.10.2" />
                     <div id="host-candidate-box" style="margin-top: 10px; font-size: 12px; color: var(--text-muted);"></div>
                 </div>
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" onclick="closeModal('modal-host')">取消</button>
-                <button type="button" class="btn btn-primary" id="btn-save-host" onclick="saveCustomHost()">保存生效</button>
+                <button type="button" class="btn btn-primary" id="btn-save-host" onclick="saveCustomHost()">保存</button>
             </div>
         </div>
     </div>
@@ -499,36 +504,36 @@
     <div class="modal-backdrop" id="modal-playback-security">
         <div class="modal-card modal-large">
             <div class="modal-header">
-                <h3>🔑 Jellyfin / IPTV 播放令牌</h3>
+                <h3>播放令牌</h3>
                 <button class="modal-close" onclick="closeModal('modal-playback-security')">&times;</button>
             </div>
             <div class="modal-body playback-security-body">
                 <p class="section-desc">
-                    播放令牌独立于网页登录会话，Jellyfin 不会因管理员退出或登录过期而断开。新生成的令牌为纯 6 位数字，错误尝试会触发临时锁定；服务端仅保存摘要和管理员密码加密后的恢复密文。
+                    播放令牌独立于管理登录，退出或修改管理密码不会中断 Jellyfin 播放。
                 </p>
                 <div class="playback-auth-setting">
                     <label class="switch-label" for="playback-token-auth-enabled">
                         <input type="checkbox" id="playback-token-auth-enabled" checked>
                         <span class="switch-slider"></span>
-                        <span class="switch-text">启用播放令牌鉴权</span>
+                        <span class="switch-text">启用播放令牌</span>
                     </label>
-                    <p>关闭后 M3U、HLS 和分片地址不再携带或校验令牌，仅建议完全不对公网开放服务的用户使用。</p>
+                    <p>关闭后播放地址不再校验令牌，仅建议纯内网环境使用。</p>
                 </div>
                 <div class="playback-token-status" id="playback-token-status">正在读取令牌状态...</div>
                 <div class="form-group">
-                    <label for="playback-m3u-url">当前 M3U 订阅地址</label>
+                    <label for="playback-m3u-url">M3U 订阅地址</label>
                     <div class="secure-url-row">
                         <input type="text" id="playback-m3u-url" readonly placeholder="尚未生成播放令牌">
-                        <button type="button" class="btn btn-secondary" id="btn-copy-secure-m3u">复制地址</button>
+                        <button type="button" class="btn btn-secondary" id="btn-copy-secure-m3u">复制</button>
                     </div>
                 </div>
                 <form id="form-rotate-playback-token" class="token-rotation-form">
                     <div class="auth-error" id="playback-token-error" role="alert"></div>
                     <div class="token-warning">
-                        ⚠️ 启用鉴权时，轮换会使旧的带令牌 M3U、HLS 和分片地址立即失效；关闭鉴权时无令牌地址保持不变。
+                        更换令牌后，旧的带令牌 M3U 与播放地址会立即失效。
                     </div>
                     <div class="editor-actions">
-                        <button type="submit" class="btn btn-danger" id="btn-rotate-playback-token">轮换 6 位数字令牌</button>
+                        <button type="submit" class="btn btn-danger" id="btn-rotate-playback-token">更换令牌</button>
                     </div>
                 </form>
             </div>
@@ -541,7 +546,7 @@
     <div class="modal-backdrop" id="modal-password">
         <div class="modal-card modal-password-card">
             <div class="modal-header">
-                <h3>🔐 修改管理员密码</h3>
+                <h3>修改密码</h3>
                 <button class="modal-close" onclick="closeModal('modal-password')">&times;</button>
             </div>
             <form id="form-change-password">
@@ -551,19 +556,19 @@
                         <input type="password" id="current-admin-password" autocomplete="current-password" maxlength="256" required>
                     </div>
                     <div class="form-group">
-                        <label for="new-admin-password">新密码 <span class="tip">（至少 12 个字符）</span></label>
+                        <label for="new-admin-password">新密码 <span class="tip">12 位以上</span></label>
                         <input type="password" id="new-admin-password" autocomplete="new-password" minlength="12" maxlength="256" required>
                     </div>
                     <div class="form-group">
-                        <label for="confirm-admin-password">确认新密码</label>
+                        <label for="confirm-admin-password">确认密码</label>
                         <input type="password" id="confirm-admin-password" autocomplete="new-password" minlength="12" maxlength="256" required>
                     </div>
                     <div class="auth-error" id="password-change-error" role="alert"></div>
-                    <p class="password-session-note">修改成功后，其它浏览器中的旧会话会立即失效。</p>
+                    <p class="password-session-note">修改后其他设备上的管理登录会立即失效。</p>
                 </div>
                 <div class="modal-footer">
                     <button type="button" class="btn btn-secondary" onclick="closeModal('modal-password')">取消</button>
-                    <button type="submit" class="btn btn-primary" id="btn-save-password">保存新密码</button>
+                    <button type="submit" class="btn btn-primary" id="btn-save-password">保存</button>
                 </div>
             </form>
         </div>
@@ -592,6 +597,6 @@
     <!-- Toast Notification -->
     <div id="toast-container" class="toast-container"></div>
 
-    <script src="js/app.js?v=2.0.0-cookie-checked"></script>
+    <script src="js/app.js?v=2.0.0-ui-polish"></script>
 </body>
 </html>
