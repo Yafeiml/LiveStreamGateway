@@ -640,7 +640,7 @@ function updateCookieStatusSummary() {
         const hasVal = configured[p] === true;
         if (hasVal) {
             configuredCount++;
-            if (statuses[p] && statuses[p].isValid === false) {
+            if (statuses[p]?.isValid === false && !statuses[p].isNetworkError) {
                 hasExpired = true;
             }
         }
@@ -768,13 +768,14 @@ function createChannelCardHtml(ch, canReorder = true) {
     // 平台 Cookie 状态与真伪检测状态展示
     const platformKey = platform || 'huya';
     const hasPlatformCookie = appState.config?.cookieConfigured?.[platformKey] === true || ch.isCookieConfigured === true;
-    const cookieStatus = appState.cookieStatuses?.[platformKey] || {
-        configured: ch.isCookieConfigured ?? hasPlatformCookie,
-        isValid: ch.isCookieValid ?? true,
-        isNetworkError: ch.isCookieNetworkError ?? false,
-        username: ch.cookieUsername ?? '',
-        message: ch.cookieStatusMessage ?? ''
+    const platformStatus = appState.cookieStatuses?.[platformKey];
+    const cookieStatus = platformStatus ?? {
+        isValid: ch.isCookieValid,
+        isNetworkError: ch.isCookieNetworkError,
+        message: ch.cookieStatusMessage
     };
+    // Older servers also return isCookieValid=false before the first check.
+    const checked = platformStatus != null || (ch.isCookieChecked ?? (ch.isCookieValid === true || ch.isCookieNetworkError === true));
 
     let cookieDisplayText = `<span class="cookie-tag-inline muted">⚪ 免登录</span>`;
     if (platformKey === 'youtube') {
@@ -782,7 +783,9 @@ function createChannelCardHtml(ch, canReorder = true) {
             ? '<span class="cookie-tag-inline active">已配置</span>'
             : '<span class="cookie-tag-inline muted">匿名播放</span>';
     } else if (hasPlatformCookie) {
-        if (cookieStatus.isValid === false && !cookieStatus.isNetworkError) {
+        if (!checked) {
+            cookieDisplayText = '<span class="cookie-tag-inline muted" title="唤醒播放或手动检测后更新授权状态">已配置（待检测）</span>';
+        } else if (cookieStatus.isValid === false && !cookieStatus.isNetworkError) {
             // 明确确认过期，高亮红字
             cookieDisplayText = `<span class="cookie-tag-inline expired" title="${escapeHtml(cookieStatus.message || 'Cookie已失效')}">🔴 已过期</span>`;
         } else if (cookieStatus.isNetworkError) {
@@ -1770,7 +1773,7 @@ function renderPlatformCookieCards() {
                 tag.innerHTML = `<span class="status-dot"></span><span class="status-text">已过期: ${escapeHtml(status.message || '账号未登录')}</span>`;
             } else {
                 tag.className = 'cookie-badge-status';
-                tag.innerHTML = `<span class="status-dot"></span><span class="status-text">已配置</span>`;
+                tag.innerHTML = `<span class="status-dot"></span><span class="status-text">已配置（待检测）</span>`;
             }
         }
     });

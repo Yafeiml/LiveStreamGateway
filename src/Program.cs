@@ -695,6 +695,7 @@ app.MapGet("/api/status", (HttpRequest request) =>
                 channelState = status?.State.ToString() ?? "Idle",
                 isLive = isStreaming,
                 isCookieConfigured = cookieStatus?.Configured ?? (!string.IsNullOrWhiteSpace(channel.Cookies)),
+                isCookieChecked = cookieStatus != null,
                 isCookieValid = cookieStatus?.IsValid ?? false,
                 isCookieNetworkError = cookieStatus?.IsNetworkError ?? false,
                 cookieUsername = cookieStatus?.Username ?? "",
@@ -2378,6 +2379,7 @@ public static class Globals
     public static readonly ConcurrentDictionary<string, M3u8CacheEntry> M3u8Cache = new();
     public static readonly ConcurrentDictionary<string, SemaphoreSlim> HuyaRefreshLocks = new();
     public static readonly ConcurrentDictionary<string, PlatformCookieStatus> PlatformCookieStatuses = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<(string Platform, string Cookie), Task<PlatformCookieStatus>> PendingCookieChecks = new();
 
     // 【OnDemand】每个频道最后一次 m3u8 请求时间，用于判断是否进入空闲
     public static readonly ConcurrentDictionary<string, DateTime> LastClientAccessTime = new();
@@ -2603,18 +2605,39 @@ public static class Globals
         }
     }
 
-    public static async Task<PlatformCookieStatus> CheckPlatformCookieAsync(string platform)
+    public static Task<PlatformCookieStatus> CheckPlatformCookieAsync(string platform) =>
+        StartPlatformCookieCheck(platform, onWake: false, CookieVerifier.VerifyAsync)!;
+
+    internal static Task<PlatformCookieStatus>? StartPlatformCookieCheck(string platform, bool onWake,
+        Func<string, string?, Task<PlatformCookieStatus>> verify)
     {
-        string p = (platform ?? "").Trim().ToLower();
-        string cookie = "";
+        string p = (platform ?? "").Trim().ToLowerInvariant();
         lock (ConfigLock)
         {
-            if (Config.CookieProfiles.TryGetValue(p, out var c))
-                cookie = c;
+            string cookie = Config.CookieProfiles.GetValueOrDefault(p) ?? "";
+            if (onWake && (p is not ("huya" or "douyu" or "bilibili") ||
+                string.IsNullOrWhiteSpace(cookie) || PlatformCookieStatuses.ContainsKey(p))) return null;
+            var key = (p, cookie);
+            if (PendingCookieChecks.TryGetValue(key, out var pending)) return pending;
+            return PendingCookieChecks[key] = Task.Run(async () =>
+            {
+                try { return await VerifyPlatformCookieAsync(p, cookie, verify); }
+                finally { lock (ConfigLock) PendingCookieChecks.Remove(key); }
+            });
         }
+    }
 
-        var previousStatus = PlatformCookieStatuses.TryGetValue(p, out var oldSt) ? oldSt : null;
-        var newStatus = await CookieVerifier.VerifyAsync(p, cookie);
+    private static async Task<PlatformCookieStatus> VerifyPlatformCookieAsync(string p, string cookie,
+        Func<string, string?, Task<PlatformCookieStatus>> verify)
+    {
+        PlatformCookieStatuses.TryGetValue(p, out var previousStatus);
+        PlatformCookieStatus newStatus;
+        try { newStatus = await verify(p, cookie); }
+        catch (Exception)
+        {
+            newStatus = new PlatformCookieStatus { Platform = p, Configured = !string.IsNullOrWhiteSpace(cookie),
+                IsNetworkError = true, LastChecked = DateTime.Now, Message = "平台检测暂不可用" };
+        }
 
         // 【关键防误判机制】：网络/SSL等非认证错误绝不能改变已授权凭据的有效状态
         if (newStatus.Configured && newStatus.IsNetworkError)
@@ -2636,7 +2659,8 @@ public static class Globals
             }
         }
 
-        PlatformCookieStatuses[p] = newStatus;
+        lock (ConfigLock)
+            if (cookie == (Config.CookieProfiles.GetValueOrDefault(p) ?? "")) PlatformCookieStatuses[p] = newStatus;
         return newStatus;
     }
 
@@ -2770,9 +2794,11 @@ public partial class StreamManagerService : BackgroundService, IAsyncDisposable
     public StreamManagerService() : this(CreateHuyaProbeClient()) { }
 
     internal StreamManagerService(HttpClient huyaProbeClient,
-        Func<ChannelConfig, CancellationToken, Task<YouTubeLiveSource>>? resolveYouTube = null)
+        Func<ChannelConfig, CancellationToken, Task<YouTubeLiveSource>>? resolveYouTube = null,
+        Func<string, string?, Task<PlatformCookieStatus>>? verifyCookie = null)
     {
         _huyaProbeClient = huyaProbeClient;
+        _verifyCookie = verifyCookie ?? CookieVerifier.VerifyAsync;
         _resolveYouTube = resolveYouTube ?? ((channel, token) =>
             YouTubeExtractor.ResolveAsync(channel.Url, channel.Quality, channel.Cookies, token, channel.TitleFilter));
         Globals.StreamManager = this;

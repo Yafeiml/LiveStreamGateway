@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using LiveStreamGateway;
 
 public partial class StreamManagerService
 {
@@ -11,6 +12,7 @@ public partial class StreamManagerService
     }
 
     private readonly object _demandLock = new();
+    private readonly Func<string, string?, Task<PlatformCookieStatus>> _verifyCookie;
     private readonly Dictionary<string, DemandStart> _demandStarts = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DateTime> _unconfirmedDemand = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, (ChannelState State, string Message, ConsoleColor Color)> _sleepVerdicts = new(StringComparer.Ordinal);
@@ -127,7 +129,11 @@ public partial class StreamManagerService
                     ChannelStatus? status;
                     lock (Globals.StatusLock) status = Globals.ChannelStatuses.Find(s => s.Id == id);
                     if (channel != null && status != null)
+                    {
+                        if (!job.Cancellation.IsCancellationRequested && IsAutoSleepChannel(channel))
+                            _ = Globals.StartPlatformCookieCheck(channel.Platform, onWake: true, _verifyCookie);
                         await StartSingleChannelAsync(channel, status, job.Cancellation.Token);
+                    }
                 }
                 catch (OperationCanceledException) when (job.Cancellation.IsCancellationRequested) { }
                 catch (Exception)
@@ -194,6 +200,6 @@ public partial class StreamManagerService
                     (!IsAutoSleepChannel(c) || HasDemand(c.Id, Globals.Config.IdleTimeoutSeconds)))
                 .Select(c => c.Platform).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         foreach (string platform in platforms)
-            await Globals.CheckPlatformCookieAsync(platform);
+            await Globals.StartPlatformCookieCheck(platform, onWake: false, _verifyCookie)!;
     }
 }

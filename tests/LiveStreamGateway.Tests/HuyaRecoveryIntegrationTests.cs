@@ -1354,7 +1354,8 @@ public sealed partial class HuyaRecoveryIntegrationTests
         private string? _previousStreamingMode;
         private Task? _start;
         internal RecoveryTestScope(HttpClient? probeClient = null,
-            Func<ChannelConfig, CancellationToken, Task<YouTubeLiveSource>>? resolveYouTube = null)
+            Func<ChannelConfig, CancellationToken, Task<YouTubeLiveSource>>? resolveYouTube = null,
+            Func<string, string?, Task<PlatformCookieStatus>>? verifyCookie = null)
         {
             string id = "huya-recovery-test-" + Guid.NewGuid().ToString("N");
             Channel = new ChannelConfig
@@ -1364,8 +1365,8 @@ public sealed partial class HuyaRecoveryIntegrationTests
             };
             Status = new ChannelStatus { Id = id, Name = id, State = ChannelState.Ready };
             Extractor = new DelayedExtractor(id);
-            Service = probeClient == null && resolveYouTube == null ? new StreamManagerService()
-                : new StreamManagerService(probeClient ?? new HttpClient(), resolveYouTube);
+            Service = probeClient == null && resolveYouTube == null && verifyCookie == null ? new StreamManagerService()
+                : new StreamManagerService(probeClient ?? new HttpClient(), resolveYouTube, verifyCookie);
             Budget = new AutomaticRecoveryBudget();
             PrivateDictionary<AutomaticRecoveryBudget>(Service, "_automaticRecoveryBudgets")[id] = Budget;
             Globals.Extractors[id] = Extractor;
