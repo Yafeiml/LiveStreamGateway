@@ -1205,7 +1205,6 @@ function youtubeSourceUrl(rawUrl) {
 }
 
 const YOUTUBE_QUALITY_PRESETS = ['2160p60', '1440p60', '1080p60', '1080p', '720p60', '720p', '480p'];
-const YOUTUBE_PRESET_HINT = '未开播时将作为画质上限，开播后自动匹配或回退。';
 
 function youtubeQualityLabel(value, compact = false) {
     if (!value || /^(auto|OD)$/i.test(value)) return compact ? '自动' : '自动（最高 4K60）';
@@ -1227,10 +1226,13 @@ function youtubeCardQualityHtml(ch) {
     return selected === '自动' ? `自动（${actual}）` : `${selected}（实际 ${actual}）`;
 }
 
-function youtubeQualityHint(text) {
+function updateQualityHint() {
+    const source = document.getElementById('channel-quality').dataset.source;
+    const request = appState.channelInfoRequest;
     const hint = document.getElementById('channel-quality-hint');
-    hint.textContent = text;
-    hint.hidden = !text;
+    const pending = source && request?.url === source && !request.controller.signal.aborted;
+    hint.textContent = source === 'youtube' ? '请补全链接' : pending ? '获取中…' : '';
+    hint.hidden = !hint.textContent;
 }
 
 function setYoutubeQualities(qualities, selection, loaded = qualities.length > 0) {
@@ -1274,18 +1276,19 @@ function updatePlatformUi(platform, isUserUrlPresent = false) {
     document.getElementById('channel-platform').value = platform || 'huya';
     const field = document.getElementById('channel-quality');
     const source = platform === 'youtube' ? (youtubeSourceUrl(document.getElementById('channel-url').value) || 'youtube') : '';
+    document.getElementById('channel-quality-label').textContent = source ? '最高画质' : '画质';
+    document.getElementById('channel-quality-help').hidden = !source;
     document.getElementById('youtube-title-filter-group').hidden = !source.endsWith('/live');
     if (source !== (field.dataset.source || '')) {
         if (source) {
             if (!field.dataset.standard) field.dataset.standard = JSON.stringify(Array.from(field.options, option => [option.text, option.value]));
             setYoutubeQualities([], 'auto');
-            youtubeQualityHint(source === 'youtube' ? '请输入有效的 YouTube 链接。' : '正在获取画质…');
         } else {
             field.replaceChildren(...JSON.parse(field.dataset.standard).map(pair => new Option(...pair)));
-            youtubeQualityHint('');
         }
         field.dataset.source = source;
     }
+    updateQualityHint();
     const badge = document.getElementById('detected-platform-badge');
     const cookieText = document.getElementById('channel-cookie-status-text');
     const cookieBox = document.getElementById('channel-cookie-status-display');
@@ -1370,6 +1373,7 @@ function youtubeTitleFilter() {
 function onYouTubeFilterInput() {
     clearTimeout(appState.urlDebounceTimer);
     appState.channelInfoRequest?.controller.abort();
+    updateQualityHint();
     const id = document.getElementById('channel-id');
     if (!id.disabled && id.value === id.dataset.suggested) id.value = '';
     appState.urlDebounceTimer = setTimeout(() => autoFetchChannelInfo(true), 400);
@@ -1393,7 +1397,7 @@ async function autoFetchChannelInfo(silent = false) {
     updatePlatformUi(platform, true);
     const lookupUrl = sanitizeUrl(rawUrl, platform);
     if (platform === 'youtube' && !lookupUrl) {
-        if (!silent) showToast('请输入有效的 YouTube 链接。', 'warning');
+        if (!silent) showToast('请补全链接', 'warning');
         return;
     }
     const titleFilter = youtubeTitleFilter();
@@ -1402,9 +1406,10 @@ async function autoFetchChannelInfo(silent = false) {
     appState.channelInfoRequest?.controller.abort();
     const request = { url: lookupUrl, titleFilter, controller: new AbortController() };
     appState.channelInfoRequest = request;
-    if (platform === 'youtube') youtubeQualityHint('正在获取画质…');
+    updateQualityHint();
     const isCurrent = () => appState.channelInfoRequest === request &&
-        lookupUrl === sanitizeUrl(urlInput.value, detectPlatformFromUrl(urlInput.value)) && titleFilter === youtubeTitleFilter();
+        !request.controller.signal.aborted && lookupUrl === sanitizeUrl(urlInput.value, detectPlatformFromUrl(urlInput.value)) &&
+        titleFilter === youtubeTitleFilter();
 
     if (btn) {
         btn.innerText = '识别中...';
@@ -1428,7 +1433,6 @@ async function autoFetchChannelInfo(silent = false) {
             if (platform === 'youtube') {
                 const levels = Array.isArray(data.qualities) ? data.qualities : [];
                 setYoutubeQualities(levels, document.getElementById('channel-quality').value, true);
-                youtubeQualityHint(levels.length ? '' : YOUTUBE_PRESET_HINT);
             }
             if (data.name && nameInput && (!silent || !appState.editingChannelId && (!nameInput.value || nameInput.value === nameInput.dataset.suggested))) {
                 nameInput.value = data.name;
@@ -1450,12 +1454,12 @@ async function autoFetchChannelInfo(silent = false) {
         if (err.name === 'AbortError' || !isCurrent()) return;
         if (platform === 'youtube') {
             setYoutubeQualities([], document.getElementById('channel-quality').value);
-            youtubeQualityHint(YOUTUBE_PRESET_HINT);
         }
         if (!silent) showToast('识别失败: ' + err.message, 'error');
     } finally {
         if (appState.channelInfoRequest === request) {
             appState.channelInfoRequest = null;
+            updateQualityHint();
             if (btn) {
                 btn.innerText = '自动识别';
                 btn.disabled = false;
@@ -1504,9 +1508,7 @@ function openEditChannelModal(id) {
     updatePlatformUi(platform, true);
     if (platform === 'youtube') {
         setYoutubeQualities([], channel.quality);
-        if (status?.channelState === 'Sleeping') {
-            youtubeQualityHint(YOUTUBE_PRESET_HINT);
-        } else {
+        if (!['Sleeping', 'Offline'].includes(status?.channelState)) {
             autoFetchChannelInfo(true);
         }
     } else {
@@ -1528,7 +1530,7 @@ async function saveChannel(event) {
 
     url = sanitizeUrl(url, platform);
     if (platform === 'youtube' && !url) {
-        showToast('请输入有效的 YouTube 链接。', 'warning');
+        showToast('请补全链接', 'warning');
         document.getElementById('channel-url').focus();
         return;
     }
@@ -2392,6 +2394,7 @@ function closeModal(id) {
         clearTimeout(appState.urlDebounceTimer);
         appState.channelInfoRequest?.controller.abort();
         appState.channelInfoRequest = null;
+        updateQualityHint();
         const button = document.getElementById('btn-auto-fetch');
         button.disabled = false;
         button.innerText = '自动识别';

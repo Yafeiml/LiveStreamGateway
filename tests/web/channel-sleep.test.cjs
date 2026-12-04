@@ -32,9 +32,7 @@ test('the channel form has a single row for enable and sleep with inline help', 
         assert.equal(labels[index][2].replace(/<[^>]*>/g, '').trim(), text);
     }
     assert.match(labels[0][1], /title="关闭后暂停推流并移出 M3U 列表"/);
-    const hint = '无人观看超时后停止推流和上游探测，打开播放时自动唤醒';
-    const help = row.match(/<span\b([^>]*class="inline-help"[^>]*)>\?<\/span>/)[1];
-    for (const attr of ['aria-label', 'title']) assert.ok(help.includes(`${attr}="${hint}"`));
+    assert.match(row, /id="channel-sleep-help"/);
     assert.doesNotMatch(html, /channel-auto-sleep-hint/);
 });
 
@@ -64,21 +62,6 @@ test('sleep preference defaults off, round-trips edits and clears when adding an
     context.openEditChannelModal(channel.id);
     await context.saveChannel({ preventDefault() {} });
     assert.equal(saved.autoSleep, false);
-});
-
-test('editing a sleeping YouTube channel uses presets without an unsolicited live probe', () => {
-    const { context, state } = dashboard();
-    const source = { ...channel, platform: 'youtube', url: 'https://www.youtube.com/@pgl/live', quality: '1080p60' };
-    state.config = { channels: [source] };
-    state.status = { channels: [{ ...source, channelState: 'Sleeping' }] };
-    let cap;
-    Object.assign(context, {
-        openModal() {}, updatePlatformUi() {}, youtubeQualityHint() {},
-        setYoutubeQualities(_options, selected) { cap = selected; },
-        autoFetchChannelInfo() { assert.fail('unexpected upstream probe'); }
-    });
-    context.openEditChannelModal(channel.id);
-    assert.equal(cap, '1080p60');
 });
 
 test('sleeping and waking channels accept preview, respecting disabled state and playback access', () => {

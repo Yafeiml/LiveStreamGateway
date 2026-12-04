@@ -590,7 +590,6 @@ body.channel-drag-active * {
     color: #ff9096;
 }
 .detected-platform-tag.tag-youtube { border-color: rgba(255, 75, 85, 0.3); }
-#channel-quality-hint { color: var(--text-muted); font-size: 12px; }
 
 .channel-name {
     font-size: 16px;
@@ -1008,8 +1007,27 @@ form {
     align-items: center;
 }
 
+.field-label-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 20px;
+    margin-bottom: 6px;
+    overflow: visible;
+    white-space: nowrap;
+}
+
+.field-label-row label {
+    margin-bottom: 0;
+}
+
+.inline-help[hidden], .tip[hidden] {
+    display: none;
+}
+
 .inline-help {
     display: inline-flex;
+    position: relative;
     align-items: center;
     justify-content: center;
     flex: 0 0 15px;
@@ -1021,6 +1039,52 @@ form {
     font-size: 10px;
     line-height: 1;
     cursor: help;
+}
+
+.inline-help:hover,
+.inline-help:focus-visible {
+    border-color: rgba(148, 163, 184, 0.65);
+    color: var(--text-primary);
+    background: rgba(148, 163, 184, 0.12);
+    outline: none;
+    box-shadow: 0 0 0 2px rgba(148, 163, 184, 0.18);
+}
+
+.inline-help::after {
+    content: attr(data-tooltip);
+    position: absolute;
+    bottom: calc(100% + 8px);
+    left: -8px;
+    box-sizing: border-box;
+    width: max-content;
+    max-width: 240px;
+    white-space: normal;
+    text-align: left;
+    padding: 7px 10px;
+    border-radius: 8px;
+    background: #0f172a;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 400;
+    line-height: 1.5;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    pointer-events: none;
+    z-index: 30;
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity 0.12s ease;
+}
+
+.inline-help-end::after {
+    left: auto;
+    right: -8px;
+}
+
+.inline-help:hover::after,
+.inline-help:focus-visible::after {
+    opacity: 1;
+    visibility: visible;
 }
 
 .form-row .form-group {
@@ -1949,6 +2013,7 @@ input[type="search"]:-webkit-autofill {
 /* Responsive adjustments */
 @media (max-width: 640px) {
     .app-container { padding: 16px 12px; }
+    .inline-help::after { max-width: min(240px, calc(100vw - 128px)); }
     .switch-row .switch-label { gap: 6px; }
     .switch-row .channel-mode { gap: 4px; }
     .content-toolbar { flex-direction: column; align-items: stretch; }

@@ -6,7 +6,7 @@
     <title>LiveStreamGateway - 多平台直播流中继网关</title>
     <link rel="icon" type="image/x-icon" href="favicon.ico?v=2.0.0">
     <link rel="apple-touch-icon" href="app-icon.png?v=2.0.0">
-    <link rel="stylesheet" href="css/style.css?v=2.0.0-ui-polish">
+    <link rel="stylesheet" href="css/style.css?v=2.0.0-ui-polish2">
     <!-- Hls.js for live preview player -->
     <script src="https://cdn.jsdelivr.net/npm/hls.js@1.7.4/dist/hls.min.js"></script>
 </head>
@@ -296,14 +296,20 @@
                 <!-- 3. 画质等级 & 绑定 Cookie 状态 (自动匹配对应平台 Cookie) -->
                 <div class="form-row">
                     <div class="form-group">
-                        <label for="channel-quality">画质</label>
-                        <select id="channel-quality" aria-describedby="channel-quality-hint">
+                        <div class="field-label-row">
+                            <label for="channel-quality" id="channel-quality-label">画质</label>
+                            <span class="inline-help" id="channel-quality-help"
+                                  data-tooltip="优先按所选画质播放；若直播没有该档位或设备性能不足，会自动切换到可用画质。"
+                                  aria-label="优先按所选画质播放；若直播没有该档位或设备性能不足，会自动切换到可用画质。"
+                                  tabindex="0" hidden>?</span>
+                            <span class="tip" id="channel-quality-hint" role="status" hidden></span>
+                        </div>
+                        <select id="channel-quality" aria-describedby="channel-quality-help channel-quality-hint">
                             <option value="OD">OD（原画）</option>
                             <option value="BD">BD（蓝光）</option>
                             <option value="HD">HD（超清）</option>
                             <option value="SD">SD（高清）</option>
                         </select>
-                        <small id="channel-quality-hint" class="field-hint" role="status" hidden></small>
                     </div>
                     <div class="form-group">
                         <label>Cookie 状态</label>
@@ -326,7 +332,10 @@
                             <span class="switch-slider"></span>
                             <span class="switch-text">按需休眠</span>
                         </label>
-                        <span class="inline-help" id="channel-sleep-help" title="无人观看超时后停止推流和上游探测，打开播放时自动唤醒" aria-label="无人观看超时后停止推流和上游探测，打开播放时自动唤醒" tabindex="0">?</span>
+                        <span class="inline-help inline-help-end" id="channel-sleep-help"
+                              data-tooltip="无人观看一段时间后自动停止推流并休眠，打开播放时自动唤醒。"
+                              aria-label="无人观看一段时间后自动停止推流并休眠，打开播放时自动唤醒。"
+                              tabindex="0">?</span>
                     </div>
                 </div>
 
@@ -597,6 +606,6 @@
     <!-- Toast Notification -->
     <div id="toast-container" class="toast-container"></div>
 
-    <script src="js/app.js?v=2.0.0-ui-polish"></script>
+    <script src="js/app.js?v=2.0.0-ui-polish2"></script>
 </body>
 </html>
