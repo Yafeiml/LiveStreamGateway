@@ -9,12 +9,12 @@
 
 ---
 
-## 🆕 v2.0.0 更新
+## 🆕 v2.1.0 更新
 
-- 📺 **虎牙长时间观看更稳定。** 网关优先通过单路 HTTP-FLV 拉流，连接断开后重建 FFmpeg 并衔接音视频时间戳，减少 Jellyfin 或电视播放器出现的跳帧、重复片段和音画错位。
-- ▶️ **YouTube 可按频道自动追播。** 添加单场链接可收看指定比赛，添加频道入口可在多日赛事间自动跟随开播。A/B 舞台可分别按标题筛选，开播前即可设好画质上限。频道卡片显示实际输出的分辨率和帧率。
-- 🕒 **YouTube 减少重复请求。** 同频道的多个舞台共享直播列表。未开播或已预约时每 2～3 分钟检查一次，遇到人机验证或 Cookie 失效时自动延长重试间隔。
-- 🐳 **发布包已配齐 YouTube 工具。** Windows x64 压缩包和 Docker 的 `linux/amd64`、`linux/arm64` 镜像均内置 FFmpeg、yt-dlp 和 Deno。Docker 可固定使用 `ghcr.io/yafeiml/livestreamgateway:2.0.0`，或使用 `latest` 跟随更新。
+- 💤 **按频道独立休眠与快速唤醒。** 每个频道可单独勾选「按需休眠」，无人观看超时后自动停止推流和上游探测；打开播放时即时唤醒并快速衔接正片，休眠平台未检测的 Cookie 显示为「待检测」，不再误报过期。
+- ⚡ **YouTube 源复用与性能自动回退。** 自动复用未过期的 YouTube 媒体源，减少重复解析；设备性能跟不上 4K60 等高规格画质时自动降档维持流畅，并在卡片标注实际/回退画质；2160p 统一展示为 4K。
+- ✨ **管理面板视觉与文案全面精简。** 统一单色线框图标与 4 行等高频道卡片，修复开关垂直对齐问题，卡片画质补齐 `OD（原画）` 等中文说明，编辑窗双开关合并单行并新增「最高画质」/「按需休眠」暗色 `?` 气泡说明。
+- 🐳 **Windows / Docker 双端同步发布。** Windows x64 压缩包与 `linux/amd64`、`linux/arm64` Docker 镜像均内置 FFmpeg、yt-dlp 和 Deno。Docker 可固定使用 `ghcr.io/yafeiml/livestreamgateway:2.1.0`，或使用 `latest` 跟随更新。
 
 完整更新内容见 [RELEASE_NOTES.md](RELEASE_NOTES.md)。升级不会自动轮换现有播放令牌。
 
@@ -106,7 +106,7 @@
     <tr>
       <td align="left" nowrap><strong>YouTube Live</strong></td>
       <td align="center" nowrap>单场直播 / 频道追播</td>
-      <td align="center" nowrap>默认优先 2160p60</td>
+      <td align="center" nowrap>默认优先 4K60</td>
       <td align="left">默认匿名，可选 Cookie、标题筛选和画质上限</td>
     </tr>
   </tbody>
@@ -251,13 +251,13 @@ Windows 发布包和 Docker 镜像均内置 yt-dlp 和 Deno。从源码运行时
 
 ### 轮换播放令牌
 
-登录管理面板后，点击顶部 **“🔑 播放令牌”**，再点击 **“轮换 6 位数字令牌”** 并确认，即可生成新令牌，**无需再次输入管理员密码**。操作仍要求有效的管理员登录会话；完成后其它旧管理会话会失效，当前会话保持登录。
+登录管理面板后，点击顶部 **“播放令牌”**，再点击 **“更换令牌”** 并确认，即可生成新令牌，**无需再次输入管理员密码**。操作仍要求有效的管理员登录会话；完成后其它旧管理会话会失效，当前会话保持登录。
 
 升级本身不会自动轮换令牌。启用播放令牌鉴权时，主动轮换会使旧 M3U、HLS 和分片地址立即失效，请将新 M3U 地址同步到 Jellyfin / IPTV 客户端；关闭鉴权时，无令牌地址保持不变。管理员退出登录或会话过期不会中断独立播放地址。
 
 ### 修改密码与忘记密码
 
-- **已知当前密码**：登录管理端，点击顶部 **“🔐 修改密码”**，输入当前密码和新密码即可。其它管理会话会失效，但播放令牌不变，Jellyfin / IPTV 中的现有 M3U 地址无需更新。
+- **已知当前密码**：登录管理端，点击顶部 **“修改密码”**，输入当前密码和新密码即可。其它管理会话会失效，但播放令牌不变，Jellyfin / IPTV 中的现有 M3U 地址无需更新。
 - **忘记密码**：由于 `config.json` 中只保存不可逆哈希，项目无法显示、导出或找回原密码。需要执行安全重置：
 
   1. Docker 用户停止 `live-stream-gateway` 容器；原生运行用户完全退出程序；
@@ -274,7 +274,7 @@ Windows 发布包和 Docker 镜像均内置 yt-dlp 和 Deno。从源码运行时
 
 ## 🐳 Docker / NAS 极速部署
 
-官方 Docker 镜像支持 `linux/amd64` 与 `linux/arm64`。以下示例固定使用 `ghcr.io/yafeiml/livestreamgateway:2.0.0`；希望跟随最新发布时可将标签改为 `latest`。
+官方 Docker 镜像支持 `linux/amd64` 与 `linux/arm64`。以下示例固定使用 `ghcr.io/yafeiml/livestreamgateway:2.1.0`；希望跟随最新发布时可将标签改为 `latest`。
 
 ### 方式 1：Docker Compose 一键启动（推荐）
 
@@ -283,7 +283,7 @@ Windows 发布包和 Docker 镜像均内置 yt-dlp 和 Deno。从源码运行时
 ```yaml
 services:
   live-stream-gateway:
-    image: ghcr.io/yafeiml/livestreamgateway:2.0.0
+    image: ghcr.io/yafeiml/livestreamgateway:2.1.0
     container_name: live-stream-gateway
     restart: unless-stopped
     ports:
@@ -320,7 +320,7 @@ services:
 在同级目录下执行启动：
 ```bash
 # 1. 首次部署时取示例配置，升级时沿用已有文件
-test -e config.json || curl -fsSL https://raw.githubusercontent.com/Yafeiml/LiveStreamGateway/v2.0.0/config.example.json -o config.json
+test -e config.json || curl -fsSL https://raw.githubusercontent.com/Yafeiml/LiveStreamGateway/v2.1.0/config.example.json -o config.json
 
 # 2. 启动容器
 docker compose up -d
@@ -354,7 +354,7 @@ docker run -d \
   -v $(pwd)/config.json:/app/config.json \
   --tmpfs /app/hls_stream:size=512M \
   -e TZ=Asia/Shanghai \
-  ghcr.io/yafeiml/livestreamgateway:2.0.0
+  ghcr.io/yafeiml/livestreamgateway:2.1.0
 ```
 
 容器启动后，请访问 `http://<NAS的IP>:9898`，按照[首次访问引导](#admin-password-setup)在面板中创建密码并进入管理界面。
